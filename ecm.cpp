@@ -8398,7 +8398,9 @@ restart1:
 		// If our guess is wrong, that's no big deal -- sieve code is smart enough to handle it.
 		stop_reason = start_sieve_with_limit (thread_num, ecmdata.stage1_prime + 1, 16 * SQRT_B, &ecmdata.sieve_info);
 		if (stop_reason) goto exit;
-		for (ecmdata.stage1_prime = sieve (ecmdata.sieve_info); ecmdata.stage1_prime <= ecmdata.B; ecmdata.stage1_prime = next_prime) {
+		if (IniGetInt (INI_FILE, "EcmSkipStage1", 0)) ecmdata.stage1_prime = ecmdata.B + 1;
+		else ecmdata.stage1_prime = sieve (ecmdata.sieve_info);
+		for ( ; ecmdata.stage1_prime <= ecmdata.B; ecmdata.stage1_prime = next_prime) {
 			int	count;
 
 			next_prime = sieve (ecmdata.sieve_info);
@@ -8976,6 +8978,18 @@ OutputStr (thread_num, buf); }
 // Output the FFT switching and stage 2 planning messages accmulated above
 
 	OutputStr (thread_num, msgbuf);
+
+// Debug option for comparing stage 2 cost models: report the chosen plan in results.txt
+
+	if (IniGetInt (INI_FILE, "EcmPlanOnly", 0)) {
+		char	planbuf[4400];
+		for (char *p = msgbuf; *p; p++) if (*p == '\n') *p = ' ';
+		sprintf (planbuf, "PLAN type=%s N=%s B1=%" PRIu64 " B2=%" PRIu64 " worth=%.4f efficiency=%.1f stage2/stage1=%.4f fftlen=%lu numvals=%" PRIu64 " D=%" PRIu32 " poly=%" PRIu64 " threads=%d :: %s\n",
+			 IniGetInt (INI_FILE, "EcmEDSStage2", 0) && ecmdata.stage2_type == ECM_STAGE2_POLYMULT ? "eds" : ecmdata.stage2_type == ECM_STAGE2_POLYMULT ? "poly" : "pair",
+			 ecmdata.N_short_string_rep, ecmdata.B, ecmdata.C, kruppa_adjust (ecmdata.C, ecmdata.B), best_efficiency, ecmdata.est_stage2_stage1_ratio,
+			 gwfftlen (&ecmdata.gwdata), ecmdata.stage2_numvals, ecmdata.D, ecmdata.poly_size, ecmdata.stage2_threads, msgbuf);
+		writeResults (planbuf);
+	}
 
 // Restore the xz.x, xz.z, and Ad4 values.  Don't delete the Qx and Qz binaries - we'll use them to create save files.
 
