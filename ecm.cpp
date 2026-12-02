@@ -5522,7 +5522,7 @@ struct ecm_stage2_cost_data {
 	int	Ftree_polys_in_mem; /* If there is excess memory available, we can save Ftree polys in memory rather than on disk or rebuilding. */
 };
 
-double eds_stage2_cost (uint64_t B1, uint64_t B2, uint64_t numvals, int threads, double modinv_cost, uint64_t *numvals_used);
+double eds_stage2_cost (gwhandle *gwdata, uint64_t B1, uint64_t B2, uint64_t numvals, int threads, double modinv_cost, uint64_t *numvals_used);
 
 double ecm_stage2_cost (
 	void	*data)		/* ECM specific costing data */
@@ -5790,7 +5790,7 @@ double ecm_stage2_cost (
 /* Experimental EDS stage 2 cost (replaces the polymult cost when EcmEDSStage2 is set) */
 
 	else if (IniGetInt (INI_FILE, "EcmEDSStage2", 0)) {
-		cost = eds_stage2_cost (cost_data->c.B1, cost_data->c.B2, cost_data->c.numvals, cost_data->c.stage2_threads, cost_data->c.modinv_cost,
+		cost = eds_stage2_cost (cost_data->c.gwdata, cost_data->c.B1, cost_data->c.B2, cost_data->c.numvals, cost_data->c.stage2_threads, cost_data->c.modinv_cost,
 					&cost_data->c.stage2_numvals);
 		if (cost < 0.0) return (-1.0);
 		cost_data->c.est_init_transforms = 0.0;
@@ -7512,17 +7512,38 @@ static int eds_choose_D (int64_t Kmax, uint64_t B1, uint64_t B2, int *qs)
 /* Estimated cost of the EDS stage 2 in transforms, for the optimal B2 search.  Mirrors the choices ecm_eds_stage2 makes. */
 /* A progression term costs about 17 transforms (22 in init levels where P_k is kept), a ladder about 3600, one modular inverse */
 /* per row of B terms, and each polymult chunk about (K+L) coefficients at polymult cost. */
-double eds_stage2_cost (uint64_t B1, uint64_t B2, uint64_t numvals, int threads, double modinv_cost, uint64_t *numvals_used)
+/* Choose D (returned as its primes), K = phi(D) and the chunk size L.  Used by both the cost function and ecm_eds_stage2 so they agree. */
+/* K is limited by memory (numvals / 6) and by what the FFT length can safely sum in a polymult of K by K+L-1 terms. */
+static int eds_plan (gwhandle *gwdata, int64_t numvals, uint64_t B1, uint64_t B2, int *qs, int64_t *Kout, int64_t *Dout, int64_t *Lout)
+{
+	int	nq;
+	int64_t	K, D, L;
+	int64_t	Kmax = IniGetInt64 (INI_FILE, "EdsMaxK", numvals / 6);
+	if (Kmax < 8) Kmax = 8;
+	for ( ; ; ) {
+		nq = eds_choose_D (Kmax, B1, B2, qs);
+		K = 1, D = 2;
+		for (int i = 0; i < nq; i++) K *= qs[i] - 1, D *= qs[i];
+		L = IniGetInt64 (INI_FILE, "EdsChunk", K / 2);
+		if (L < 1) L = 1;
+		if (IniGetInt (INI_FILE, "EdsRoundChunk", 1)) L = (int64_t) polymult_fft_size (K + L - 1) - K + 1;
+		if (gwdata == NULL || gw_passes_safety_margin (gwdata, polymult_safety_margin (K, K + L - 1)) || Kmax <= 8) break;
+		Kmax = K - 1;
+	}
+	*Kout = K, *Dout = D, *Lout = L;
+	return (nq);
+}
+
+double eds_stage2_cost (gwhandle *gwdata, uint64_t B1, uint64_t B2, uint64_t numvals, int threads, double modinv_cost, uint64_t *numvals_used)
 {
 	int	qs[16], nq;
-	int64_t	Kmax = IniGetInt64 (INI_FILE, "EdsMaxK", (int64_t) numvals / 6);
-	if (Kmax < 8) return (-1.0);
-	nq = eds_choose_D (Kmax, B1, B2, qs);
-	double	K = 1.0, D = 2.0, zmax = 0.0, init_terms = 0.0, n = 0.0, progressions = 1.0, init_poly = 0.0;
-	for (int i = 0; i < nq; i++) { K *= qs[i] - 1; D *= qs[i]; }
+	int64_t	iK, iD, iL;
+	if ((int64_t) numvals / 6 < 8) return (-1.0);
+	nq = eds_plan (gwdata, (int64_t) numvals, B1, B2, qs, &iK, &iD, &iL);
+	// A K this small means the FFT length cannot safely do EDS polymults: let a larger FFT length (or another stage 2) win
+	if (iK < 48) return (-1.0);
+	double	K = (double) iK, D = (double) iD, L = (double) iL, zmax = 0.0, init_terms = 0.0, n = 0.0, progressions = 1.0, init_poly = 0.0;
 	for (int i = 0; i < nq; i++) zmax += (D / qs[i]) * (qs[i] - 2);
-	double	L = (double) IniGetInt64 (INI_FILE, "EdsChunk", (int64_t) K / 2);
-	if (IniGetInt (INI_FILE, "EdsRoundChunk", 1)) L = (double) polymult_fft_size ((uint64_t) (K + L - 1)) - K + 1;
 	for (int i = 0; i < nq; i++) {
 		double nn = (n == 0.0) ? qs[i] - 1 : n * (qs[i] - 1);
 		init_terms += (qs[i] - 1) * (n == 0.0 ? nn : nn + 1.5 * n);
@@ -7543,8 +7564,12 @@ double eds_stage2_cost (uint64_t B1, uint64_t B2, uint64_t numvals, int threads,
 	double	cost = main_terms * 17.0 + init_terms * 22.0 + (progressions * 4.0 + 3.0 * log2 (B)) * 3600.0 +
 		       (main_terms + init_terms) / B * modinv_cost + progressions * 8.0 * log2 (B) * modinv_cost / threads +
 		       chunks * (K + L) * pc + init_poly;
-	// ecm_eds_stage2 derives K from the planned numvals, so report all of them as used (the real peak is printed by ecm_eds_stage2)
-	if (numvals_used != NULL) *numvals_used = numvals;
+	// Report the memory this plan needs.  ecm_eds_stage2 derives K from it (numvals / 6), and K is still the best choice within that
+	// smaller limit.  Reporting all of memory as used would also stop prime95 from trying larger FFT lengths.
+	if (numvals_used != NULL) {
+		*numvals_used = (uint64_t) (6.0 * K + 9.0 * B + 100.0);
+		if (*numvals_used > numvals) *numvals_used = numvals;
+	}
 	return (cost);
 }
 
@@ -7571,21 +7596,7 @@ int ecm_eds_stage2 (
 
 /* Pick D.  Memory: init peaks near 4.25K + 3L gwnums, the main loop near 3K + 2L, plus the generator's 9B. */
 
-	{
-		int64_t	numvals = (int64_t) ecmdata->stage2_numvals;
-		int64_t	Kmax = IniGetInt64 (INI_FILE, "EdsMaxK", numvals / 6);
-		if (Kmax < 8) Kmax = 8;
-		for ( ; ; ) {
-			nq = eds_choose_D (Kmax, ecmdata->B, ecmdata->C, qs);
-			K = 1, D = 2;
-			for (int i = 0; i < nq; i++) K *= qs[i] - 1, D *= qs[i];
-			L = IniGetInt64 (INI_FILE, "EdsChunk", K / 2);
-			if (L < 1) L = 1;
-			if (IniGetInt (INI_FILE, "EdsRoundChunk", 1)) L = (int64_t) polymult_fft_size (K + L - 1) - K + 1;
-			if (gw_passes_safety_margin (gwdata, polymult_safety_margin (K, K + L - 1)) || Kmax <= 8) break;
-			Kmax = K - 1;
-		}
-	}
+	nq = eds_plan (gwdata, (int64_t) ecmdata->stage2_numvals, ecmdata->B, ecmdata->C, qs, &K, &D, &L);
 	M = D / 2;
 	ctx.D = D;
 	log2B = 0;
@@ -7596,7 +7607,7 @@ int ecm_eds_stage2 (
 		double	modinv_cost = 570.16 * log (gwdata->bit_length) - 6188.4;
 		if (modinv_cost < 125.0) modinv_cost = 125.0;
 		int64_t	B = IniGetInt64 (INI_FILE, "EdsBatch", (int64_t) (modinv_cost * 1.2 * (double) ecmdata->polydata.num_threads));
-		int64_t	Bmem = (int64_t) ecmdata->stage2_numvals / 72;
+		int64_t	Bmem = (int64_t) ecmdata->stage2_numvals / 9;		// stage2_numvals already includes the 9B for the planned B
 		if (B > Bmem && !IniGetInt64 (INI_FILE, "EdsBatch", 0)) B = Bmem;
 		while ((2 << log2B) <= B && log2B < 16) log2B++;
 	}
@@ -10834,7 +10845,7 @@ stage2_done:
 	end_timer (&stage2_timer, 0);
 	if (IniGetInt (INI_FILE, "EcmStage2TimingResults", 0)) {
 		sprintf (buf, "S2TIMING type=%s N=%s curve=%" PRIu32 " B1=%" PRIu64 " B2=%" PRIu64 " time=%.3f cpu=%.3f transforms=%" PRIu64 " memMB=%u fftlen=%lu threads=%d D=%" PRIu32 " poly=%" PRIu64 " worth=%.4f\n",
-			 IniGetInt (INI_FILE, "EcmEDSStage2", 0) ? "eds" : ecmdata.stage2_type == ECM_STAGE2_POLYMULT ? "poly" : "pair",
+			 IniGetInt (INI_FILE, "EcmEDSStage2", 0) && ecmdata.stage2_type == ECM_STAGE2_POLYMULT ? "eds" : ecmdata.stage2_type == ECM_STAGE2_POLYMULT ? "poly" : "pair",
 			 ecmdata.N_short_string_rep, ecmdata.curve, ecmdata.B, ecmdata.C, timer_value (timers, 1), process_cpu_seconds () - stage2_cpu_start, gw_get_fft_count (&ecmdata.gwdata), memused,
 			 gwfftlen (&ecmdata.gwdata), ecmdata.stage2_threads, ecmdata.D, ecmdata.poly_size, kruppa_adjust (ecmdata.C, ecmdata.B));
 		writeResults (buf);
