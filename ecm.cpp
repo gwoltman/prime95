@@ -7107,62 +7107,78 @@ static int eds_step_consts (eds_ctx *ctx, int log2B)
 	return (0);
 }
 
-/* A progression generator.  Produces p_nu = psi_{x0 + nu*D} for nu = nu0, nu0+1, ... in rows of B consecutive values, */
-/* together with their inverses.  Row r holds nu0 + r*B + i, i < B.  Sub-progression i (step B*D) runs down a column. */
+/* A progression generator for G progressions in lockstep.  Progression g produces p_nu = psi_{x0[g] + nu*D} for nu = nu0, nu0+1, ... */
+/* Each step makes one row of W = G*B terms, B consecutive terms of each progression: element g*B + i of row r is nu0 + r*B + i of */
+/* progression g.  Every column is a sub-progression with step B*D, so all columns share one set of constants, and one modular */
+/* inverse (Montgomery's trick) inverts the whole row.  Running independent progressions in lockstep is what keeps the number of */
+/* modular inverses down when the progressions are short. */
 typedef struct {
 	eds_ctx	*ctx;
-	int64_t	x0;
-	int	log2B, B;
+	int	G;			/* Number of progressions */
+	int64_t	*x0;			/* Their starting offsets */
+	int	log2B, B;		/* Columns per progression */
+	int64_t	W;			/* Row width G*B */
 	int64_t	r_have, r_out;
 	gwarray	val[4], inv[4], tmp;
 } eds_gen;
 
 static void eds_gen_free (eds_gen *gen)
 {
-	for (int r = 0; r < 4; r++) { eds_free (gen->ctx, gen->val[r], gen->B); eds_free (gen->ctx, gen->inv[r], gen->B); gen->val[r] = gen->inv[r] = NULL; }
-	eds_free (gen->ctx, gen->tmp, gen->B < 4 ? 4 : gen->B); gen->tmp = NULL;
+	for (int r = 0; r < 4; r++) { eds_free (gen->ctx, gen->val[r], gen->W); eds_free (gen->ctx, gen->inv[r], gen->W); gen->val[r] = gen->inv[r] = NULL; }
+	eds_free (gen->ctx, gen->tmp, gen->W < 4 * gen->G ? 4 * gen->G : gen->W); gen->tmp = NULL;
+	free (gen->x0); gen->x0 = NULL;
 }
 
 static int eds_gen_next_row (eds_gen *gen, gwnum **vals, gwnum **invs);
 
-static int eds_gen_init (eds_ctx *ctx, eds_gen *gen, int64_t x0, int64_t nu0, int log2B)
+static int eds_gen_init (eds_ctx *ctx, eds_gen *gen, int G, const int64_t *x0, int64_t nu0, int log2B)
 {
 	gwhandle *gwdata = ctx->gwdata;
 	int	stop_reason;
 
 	memset (gen, 0, sizeof (eds_gen));
 	gen->ctx = ctx;
-	gen->x0 = x0;
+	gen->G = G;
+	gen->x0 = (int64_t *) malloc (G * sizeof (int64_t));
+	if (gen->x0 == NULL) return (OutOfMemory (ctx->ecmdata->thread_num));
+	memcpy (gen->x0, x0, G * sizeof (int64_t));
 	gen->log2B = log2B;
 	gen->B = 1 << log2B;
+	gen->W = (int64_t) G * gen->B;
 	for (int r = 0; r < 4; r++) {
-		gen->val[r] = eds_alloc (ctx, gen->B);
-		gen->inv[r] = eds_alloc (ctx, gen->B);
+		gen->val[r] = eds_alloc (ctx, gen->W);
+		gen->inv[r] = eds_alloc (ctx, gen->W);
 		if (gen->val[r] == NULL || gen->inv[r] == NULL) return (OutOfMemory (ctx->ecmdata->thread_num));
 	}
-	gen->tmp = eds_alloc (ctx, gen->B < 4 ? 4 : gen->B);
+	gen->tmp = eds_alloc (ctx, gen->W < 4 * G ? 4 * G : gen->W);
 	if (gen->tmp == NULL) return (OutOfMemory (ctx->ecmdata->thread_num));
 	stop_reason = eds_step_consts (ctx, log2B);
 	if (stop_reason || ctx->ecmdata->factor != NULL) return (stop_reason);
 
-	// The first four rows (4B consecutive values) come from ladders (B = 1) or from a generator with half as many columns
+	// The first four rows (4B consecutive terms of each progression) come from ladders (B = 1) or from a generator with half as
+	// many columns.  With B = 1, all 4G ladder values are inverted with one modular inverse.
 	if (log2B == 0) {
-		gwnum	v[4], iv[4];
-		for (int r = 0; r < 4; r++) { eds_psi (ctx, x0 + (nu0 + r) * ctx->D, gen->val[r][0]); v[r] = gen->val[r][0]; iv[r] = gen->inv[r][0]; }
-		stop_reason = eds_batch_inv (ctx, v, iv, gen->tmp, 4);
+		gwnum	*v = (gwnum *) malloc (4 * G * sizeof (gwnum)), *iv = (gwnum *) malloc (4 * G * sizeof (gwnum));
+		if (v == NULL || iv == NULL) { free (v); free (iv); return (OutOfMemory (ctx->ecmdata->thread_num)); }
+		for (int r = 0; r < 4; r++) for (int g = 0; g < G; g++) {
+			eds_psi (ctx, x0[g] + (nu0 + r) * ctx->D, gen->val[r][g]);
+			v[r*G+g] = gen->val[r][g]; iv[r*G+g] = gen->inv[r][g];
+		}
+		stop_reason = eds_batch_inv (ctx, v, iv, gen->tmp, 4 * G);
+		free (v); free (iv);
 		if (stop_reason || ctx->ecmdata->factor != NULL) return (stop_reason);
 	} else {
 		eds_gen	sub;
 		int	half = gen->B / 2;
-		stop_reason = eds_gen_init (ctx, &sub, x0, nu0, log2B - 1);
+		stop_reason = eds_gen_init (ctx, &sub, G, x0, nu0, log2B - 1);
 		if (stop_reason || ctx->ecmdata->factor != NULL) { eds_gen_free (&sub); return (stop_reason); }
 		for (int r = 0; r < 8; r++) {
 			gwnum	*sv, *si;
 			stop_reason = eds_gen_next_row (&sub, &sv, &si);
 			if (stop_reason || ctx->ecmdata->factor != NULL) { eds_gen_free (&sub); return (stop_reason); }
-			for (int i = 0; i < half; i++) {
-				gwcopy (gwdata, sv[i], gen->val[r/2][(r&1)*half + i]);
-				gwcopy (gwdata, si[i], gen->inv[r/2][(r&1)*half + i]);
+			for (int g = 0; g < G; g++) for (int i = 0; i < half; i++) {
+				gwcopy (gwdata, sv[g*half + i], gen->val[r/2][g*gen->B + (r&1)*half + i]);
+				gwcopy (gwdata, si[g*half + i], gen->inv[r/2][g*gen->B + (r&1)*half + i]);
 			}
 		}
 		eds_gen_free (&sub);
@@ -7189,9 +7205,9 @@ typedef struct {
 	// EDS_OP_PREFIX, EDS_OP_BACK
 	gwnum	*v, *inv, *seginv;
 	int64_t	n, nseg;
-	// EDS_OP_KERN
-	gwnum	*vals, *invs, *ring, *kern, *iring;
-	int64_t	nu0, half, nfull, kern_lo, kern_hi, kern_base;
+	// EDS_OP_KERN (work unit i is term i % len of shift i / len; shift g's terms start at vals + g * stride)
+	gwnum	*vals, *invs, **rings, **kerns, **irings;
+	int64_t	len, stride, nu0, half, nfull, kern_lo, kern_hi, kern_base;
 	// EDS_OP_OUT
 	gwnum	*out, *P, *outarr, *acc;
 	int64_t	t0;
@@ -7226,13 +7242,14 @@ static void eds_helper (int helper_num, gwhandle *gwdata, void *info)
 			gwcopy (gwdata, sc, a->inv[s0]);
 		}
 		else if (a->op == EDS_OP_KERN) {
-			int64_t nu = a->nu0 + i;
+			int64_t g = i / a->len, k = i % a->len, e = g * a->stride + k;
+			int64_t nu = a->nu0 + k;
 			int64_t tau = nu - a->half;
 			int64_t slot = ((nu % a->half) + a->half) % a->half;
 			if (tau >= a->kern_lo && tau <= a->kern_hi)
-				gwmul3 (gwdata, a->ring[slot], a->invs[i], a->kern[tau - a->kern_base], GWMUL_FFT_S12);
-			if (a->iring != NULL) gwcopy (gwdata, a->invs[i], a->iring[((nu % a->nfull) + a->nfull) % a->nfull]);
-			gwcopy (gwdata, a->vals[i], a->ring[slot]);
+				gwmul3 (gwdata, a->rings[g][slot], a->invs[e], a->kerns[g][tau - a->kern_base], GWMUL_FFT_S12);
+			if (a->irings != NULL) gwcopy (gwdata, a->invs[e], a->irings[g][((nu % a->nfull) + a->nfull) % a->nfull]);
+			gwcopy (gwdata, a->vals[e], a->rings[g][slot]);
 		}
 		else if (a->op == EDS_OP_OUT) {
 			if (a->needP) {
@@ -7287,7 +7304,7 @@ static int eds_gen_next_row (eds_gen *gen, gwnum **vals, gwnum **invs)
 		memset (&a, 0, sizeof (a));
 		a.ctx = ctx;
 		a.op = EDS_OP_ROW;
-		a.count = gen->B;
+		a.count = gen->W;
 		a.o = gen->val[r & 3];			// Row r-4 (its value is no longer needed, its inverse is)
 		a.oi = gen->inv[r & 3];
 		a.um1 = gen->val[(r+1) & 3];		// Row r-3
@@ -7297,8 +7314,8 @@ static int eds_gen_next_row (eds_gen *gen, gwnum **vals, gwnum **invs)
 		a.alpha = ctx->alpha[gen->log2B];
 		a.beta = ctx->beta[gen->log2B];
 		eds_parallel (&a);
-		ctx->mults += 5 * gen->B;
-		stop_reason = eds_batch_inv_par (ctx, a.o, a.oi, gen->tmp, gen->B);
+		ctx->mults += 5 * gen->W;
+		stop_reason = eds_batch_inv_par (ctx, a.o, a.oi, gen->tmp, gen->W);
 		if (stop_reason || ctx->ecmdata->factor != NULL) return (stop_reason);
 		gen->r_have++;
 	}
@@ -7308,17 +7325,20 @@ static int eds_gen_next_row (eds_gen *gen, gwnum **vals, gwnum **invs)
 	return (0);
 }
 
-/* Tool 2: move Theta_S from the n sources v_j = (j - n/2)*D to the targets x0 + k*D, 0 <= k < L_total.  src[j] = Theta_S[v_j] / d_j. */
-/* If outarr is set, outarr[k] = (first ? 1 : outarr[k]) * P_k * result_k.  If gg is set, gg *= result_k (P_k is not needed). */
+/* Tool 2: move Theta_S from the n sources v_j = (j - n/2)*D to the targets x0[g] + k*D, 0 <= k < L_total, for G shifts g at once. */
+/* src[j] = Theta_S[v_j] / d_j.  The G kernel progressions run in lockstep in one generator.  If outarr is set, for each g in order */
+/* outarr[k] = (first && g == 0 ? 1 : outarr[k]) * P_k * result_k.  If gg is set, gg *= result_k (P_k is not needed). */
 /* Results are off by a constant factor 1/psi_{-c} common to all targets. */
+#define EDS_MAX_G	64
 static int eds_shift (
 	eds_ctx	*ctx,
 	gwnum	*src,
 	int64_t	n,
-	int64_t	x0,
+	int	G,
+	const int64_t *x0,
 	int64_t	L_total,
 	int64_t	Lchunk,
-	int	log2B,
+	int	log2W,			/* log2 of the desired total row width */
 	gwnum	*outarr,
 	bool	first,
 	gwnum	gg,
@@ -7329,29 +7349,38 @@ static int eds_shift (
 	bool	needP = (outarr != NULL);
 	int64_t	half = n / 2;
 	int	stop_reason = 0;
+	int	log2B;
 	eds_gen	gen;
-	gwarray	kern = NULL, ring = NULL, iring = NULL, out = NULL, P = NULL, acc = NULL;
-	gwnum	R = NULL;
+	gwarray	kern[EDS_MAX_G], ring[EDS_MAX_G], iring[EDS_MAX_G], out[EDS_MAX_G], P[EDS_MAX_G], acc = NULL;
+	gwnum	R[EDS_MAX_G];
 	gwarray	srcp = NULL;
 	int64_t	kern_size, Lalloc;
 
+	ASSERTG (G >= 1 && G <= EDS_MAX_G);
+	memset (kern, 0, sizeof (kern)); memset (ring, 0, sizeof (ring)); memset (iring, 0, sizeof (iring));
+	memset (out, 0, sizeof (out)); memset (P, 0, sizeof (P)); memset (R, 0, sizeof (R));
+	memset (&gen, 0, sizeof (gen));
 	if (Lchunk > L_total) Lchunk = L_total;
 	Lalloc = Lchunk;
-	// Starting a generator with B columns costs about 8B terms, so keep B well below the number of terms this shift needs.
-	// B <= n/2 keeps the ring slots that one row reads and writes distinct.
+	// Columns per progression: the desired row width shared among the G progressions.  Starting a generator with B columns costs
+	// about 8B terms, so keep B well below the number of terms each progression needs.  B <= n/2 keeps the ring slots that one row
+	// reads and writes distinct.
+	log2B = log2W;
+	while (log2B > 0 && ((int64_t) G << log2B) > ((int64_t) 1 << log2W)) log2B--;
 	while (log2B > 0 && (((int64_t) 1 << log2B) > Lchunk || ((int64_t) 1 << log2B) > half || ((int64_t) 16 << log2B) > L_total + n + half)) log2B--;
 	kern_size = n + Lchunk - 1;
-	memset (&gen, 0, sizeof (gen));
-	kern = eds_alloc (ctx, kern_size);
-	ring = eds_alloc (ctx, half);
-	out = eds_alloc (ctx, Lchunk);
-	if (kern == NULL || ring == NULL || out == NULL) goto oom;
-	if (needP) {
-		iring = eds_alloc (ctx, n);
-		P = eds_alloc (ctx, Lchunk);
-		R = gwalloc (gwdata);
-		if (iring == NULL || P == NULL || R == NULL) goto oom;
-		dbltogw (gwdata, 1.0, R);
+	for (int g = 0; g < G; g++) {
+		kern[g] = eds_alloc (ctx, kern_size);
+		ring[g] = eds_alloc (ctx, half);
+		out[g] = eds_alloc (ctx, Lchunk);
+		if (kern[g] == NULL || ring[g] == NULL || out[g] == NULL) goto oom;
+		if (needP) {
+			iring[g] = eds_alloc (ctx, n);
+			P[g] = eds_alloc (ctx, Lchunk);
+			R[g] = gwalloc (gwdata);
+			if (iring[g] == NULL || P[g] == NULL || R[g] == NULL) goto oom;
+			dbltogw (gwdata, 1.0, R[g]);
+		}
 	}
 	if (gg != NULL) {
 		acc = eds_alloc (ctx, ctx->nthreads);
@@ -7360,81 +7389,82 @@ static int eds_shift (
 	}
 
 	// The middle product only needs a cyclic convolution of length n + Lchunk - 1: wrapped terms land in the n-1 discarded outputs.
-	// Every chunk is full length (the last one computes a few unneeded targets), so the sources can be pre-FFTed once.
-	if (ctx->pre_fft && (L_total + Lchunk - 1) / Lchunk >= 3) {
+	// Every chunk is full length (the last one computes a few unneeded targets), so the sources can be pre-FFTed once for all shifts.
+	if (ctx->pre_fft && G * ((L_total + Lchunk - 1) / Lchunk) >= 3) {
 		srcp = polymult_preprocess (&ecmdata->polydata, src, n, n + Lchunk - 1, n + Lchunk - 1, POLYMULT_CIRCULAR | POLYMULT_MULMID | POLYMULT_PRE_FFT);
 		if (srcp == NULL) goto oom;
 	} else
 		srcp = src;
 
-	stop_reason = eds_gen_init (ctx, &gen, x0, -(n - 1), log2B);
+	stop_reason = eds_gen_init (ctx, &gen, G, x0, -(n - 1), log2B);
 	if (stop_reason || ecmdata->factor != NULL) goto done;
 
 	{
 	int64_t	t0 = 0;				// First target of the current chunk
 	int64_t	Lc = Lchunk;			// Targets in the current chunk
 	int64_t	nu = -(n - 1);			// Progression index of the first term in the row
+	int64_t	B = gen.B;
 	for ( ; ; ) {
 		gwnum	*vals, *invs;
 		stop_reason = eds_gen_next_row (&gen, &vals, &invs);
 		if (stop_reason || ecmdata->factor != NULL) goto done;
-		for (int64_t i = 0; i < gen.B; ) {
-			// Process terms up to the end of the row or the term completing the current chunk's kernel
+		for (int64_t i = 0; i < B; ) {
+			// Process terms up to the end of the row or the term completing the current chunk's kernel (the same for every shift)
 			int64_t	tau_i = nu + i - half;
-			int64_t	i_end = gen.B;
+			int64_t	i_end = B;
 			bool	chunk_done = FALSE;
-			if (t0 + Lc - 1 - tau_i < gen.B - i) i_end = i + (t0 + Lc - 1 - tau_i) + 1, chunk_done = TRUE;
+			if (t0 + Lc - 1 - tau_i < B - i) i_end = i + (t0 + Lc - 1 - tau_i) + 1, chunk_done = TRUE;
 
 			// Running product of p over [nu-n+1, nu] (starting at -n/2+1) and P_k for k = nu - n/2.  Sequential.
 			if (needP) {
-				for (int64_t j = i; j < i_end; j++) {
-					int64_t	nuj = nu + j, tau = nuj - half;
-					if (nuj >= -half + 1) {
-						gwmul3 (gwdata, R, vals[j], R, GWMUL_FFT_S12);
-						if (nuj - n >= -half + 1) gwmul3 (gwdata, R, iring[((nuj % n) + n) % n], R, GWMUL_FFT_S12);
-						ctx->mults += 2;
+				for (int g = 0; g < G; g++) {
+					for (int64_t j = i; j < i_end; j++) {
+						int64_t	nuj = nu + j, tau = nuj - half;
+						if (nuj >= -half + 1) {
+							gwmul3 (gwdata, R[g], vals[g*B + j], R[g], GWMUL_FFT_S12);
+							if (nuj - n >= -half + 1) gwmul3 (gwdata, R[g], iring[g][((nuj % n) + n) % n], R[g], GWMUL_FFT_S12);
+							ctx->mults += 2;
+						}
+						if (tau >= t0 && tau < t0 + Lc) gwcopy (gwdata, R[g], P[g][tau - t0]);
 					}
-					if (tau >= t0 && tau < t0 + Lc) gwcopy (gwdata, R, P[tau - t0]);
 				}
 			}
 
-			// Kernel K(tau) = p_tau / p_{tau+n/2}, and save p and 1/p in the rings.  Parallel.
+			// Kernel K(tau) = p_tau / p_{tau+n/2}, and save p and 1/p in the rings.  Parallel over all shifts and terms.
 			{
 				eds_par	a;
 				memset (&a, 0, sizeof (a));
-				a.ctx = ctx; a.op = EDS_OP_KERN; a.count = i_end - i;
-				a.vals = vals + i; a.invs = invs + i; a.ring = ring; a.kern = kern; a.iring = iring;
+				a.ctx = ctx; a.op = EDS_OP_KERN; a.count = G * (i_end - i); a.len = i_end - i; a.stride = B;
+				a.vals = vals + i; a.invs = invs + i; a.rings = ring; a.kerns = kern; a.irings = needP ? iring : NULL;
 				a.nu0 = nu + i; a.half = half; a.nfull = n;
 				a.kern_lo = t0 - (n - 1); a.kern_hi = t0 + Lc - 1; a.kern_base = t0 - (n - 1);
 				eds_parallel (&a);
-				ctx->mults += i_end - i;
+				ctx->mults += G * (i_end - i);
 			}
 			i = i_end;
 
-			// When the chunk's kernel is complete, do the polymult and consume the results
+			// When the chunks' kernels are complete, do the polymults and consume the results, shift by shift
 			if (chunk_done) {
-				start_timer (ctx->tm, 0);
-				polymult2 (&ctx->ecmdata->polydata, srcp, n, kern, n + Lc - 1, out, Lc, NULL, n + Lc - 1, n - 1, POLYMULT_CIRCULAR | POLYMULT_MULMID);
-				end_timer (ctx->tm, 0);
-				ctx->polymults++;
-				{
+				for (int g = 0; g < G; g++) {
+					start_timer (ctx->tm, 0);
+					polymult2 (&ctx->ecmdata->polydata, srcp, n, kern[g], n + Lc - 1, out[g], Lc, NULL, n + Lc - 1, n - 1, POLYMULT_CIRCULAR | POLYMULT_MULMID);
+					end_timer (ctx->tm, 0);
+					ctx->polymults++;
 					eds_par	a;
 					memset (&a, 0, sizeof (a));
 					a.ctx = ctx; a.op = EDS_OP_OUT; a.count = (L_total - t0 < Lc) ? L_total - t0 : Lc;
-					a.out = out; a.P = P; a.outarr = outarr; a.acc = acc; a.t0 = t0; a.first = first; a.needP = needP;
+					a.out = out[g]; a.P = P[g]; a.outarr = outarr; a.acc = acc; a.t0 = t0; a.first = first && g == 0; a.needP = needP;
 					eds_parallel (&a);
-					ctx->mults += a.count * ((needP ? (first ? 1 : 2) : 0) + (acc != NULL ? 1 : 0));
-				}
-				if (gw_test_for_error (gwdata)) { stop_reason = STOP_FATAL_ERROR; goto done; }
-				// Slide the kernel window: keep the last n-1 entries
-				{
+					ctx->mults += a.count * ((needP ? (a.first ? 1 : 2) : 0) + (acc != NULL ? 1 : 0));
+					// Slide the kernel window: keep the last n-1 entries
 					gwnum	*keep = (gwnum *) malloc ((size_t) Lc * sizeof (gwnum));
 					if (keep == NULL) goto oom;
-					memcpy (keep, kern, (size_t) Lc * sizeof (gwnum));
-					memmove (kern, kern + Lc, (size_t) (kern_size - Lc) * sizeof (gwnum));
-					memcpy (kern + kern_size - Lc, keep, (size_t) Lc * sizeof (gwnum));
+					memcpy (keep, kern[g], (size_t) Lc * sizeof (gwnum));
+					memmove (kern[g], kern[g] + Lc, (size_t) (kern_size - Lc) * sizeof (gwnum));
+					memcpy (kern[g] + kern_size - Lc, keep, (size_t) Lc * sizeof (gwnum));
 					free (keep);
 				}
+				if (gw_test_for_error (gwdata)) { stop_reason = STOP_FATAL_ERROR; goto done; }
 				t0 += Lc;
 				if (progress != NULL) {
 					stop_reason = (*progress) (ctx, t0, L_total);
@@ -7443,7 +7473,7 @@ static int eds_shift (
 				if (t0 >= L_total) goto finished;
 			}
 		}
-		nu += gen.B;
+		nu += B;
 	}
 	}
 
@@ -7454,13 +7484,15 @@ finished:
 
 done:	eds_gen_free (&gen);
 	if (srcp != NULL && srcp != src) gwfree_array (gwdata, srcp);
-	eds_free (ctx, kern, n + Lalloc - 1);
-	eds_free (ctx, ring, half);
-	eds_free (ctx, out, Lalloc);
-	eds_free (ctx, iring, n);
-	eds_free (ctx, P, Lalloc);
+	for (int g = 0; g < G; g++) {
+		eds_free (ctx, kern[g], n + Lalloc - 1);
+		eds_free (ctx, ring[g], half);
+		eds_free (ctx, out[g], Lalloc);
+		eds_free (ctx, iring[g], n);
+		eds_free (ctx, P[g], Lalloc);
+		if (R[g] != NULL) gwfree (gwdata, R[g]);
+	}
 	eds_free (ctx, acc, ctx->nthreads);
-	if (R != NULL) gwfree (gwdata, R);
 	return (stop_reason);
 oom:	stop_reason = OutOfMemory (ecmdata->thread_num);
 	goto done;
@@ -7511,7 +7543,8 @@ static int eds_choose_D (int64_t Kmax, uint64_t B1, uint64_t B2, int *qs)
 
 /* Estimated cost of the EDS stage 2 in transforms, for the optimal B2 search.  Mirrors the choices ecm_eds_stage2 makes. */
 /* A progression term costs about 17 transforms (22 in init levels where P_k is kept), a ladder about 3600, one modular inverse */
-/* per row of B terms, and each polymult chunk about (K+L) coefficients at polymult cost. */
+/* per row of B terms (the progressions of a level run in lockstep and share rows), about 8*log2(B) inverses to start the generators */
+/* of each level, and each polymult chunk about (K+L) coefficients at polymult cost. */
 /* Choose D (returned as its primes), K = phi(D) and the chunk size L.  Used by both the cost function and ecm_eds_stage2 so they agree. */
 /* K is limited by memory (numvals / 6) and by what the FFT length can safely sum in a polymult of K by K+L-1 terms. */
 static int eds_plan (gwhandle *gwdata, int64_t numvals, uint64_t B1, uint64_t B2, int *qs, int64_t *Kout, int64_t *Dout, int64_t *Lout)
@@ -7562,7 +7595,7 @@ double eds_stage2_cost (gwhandle *gwdata, uint64_t B1, uint64_t B2, uint64_t num
 	double	pc = 2.145 + 0.58 * log2 ((K + L) / 105.0);
 	if (pc < 1.0) pc = 1.0;
 	double	cost = main_terms * 17.0 + init_terms * 22.0 + (progressions * 4.0 + 3.0 * log2 (B)) * 3600.0 +
-		       (main_terms + init_terms) / B * modinv_cost + progressions * 8.0 * log2 (B) * modinv_cost / threads +
+		       (main_terms + init_terms) / B * modinv_cost + (nq + 2) * 8.0 * log2 (B) * modinv_cost +
 		       chunks * (K + L) * pc + init_poly;
 	// Report the memory this plan needs.  ecm_eds_stage2 derives K from it (numvals / 6), and K is still the best choice within that
 	// smaller limit.  Reporting all of memory as used would also stop prime95 from trying larger FFT lengths.
@@ -7645,8 +7678,9 @@ int ecm_eds_stage2 (
 	{
 		eds_gen	gen;
 		int	lb = log2B;
+		int64_t	zero_x0 = 0;
 		while (lb > 0 && (4 << lb) > K) lb--;
-		stop_reason = eds_gen_init (&ctx, &gen, 0, 1, lb);
+		stop_reason = eds_gen_init (&ctx, &gen, 1, &zero_x0, 1, lb);
 		for (int64_t j = 1; !stop_reason && ecmdata->factor == NULL && j < K; ) {
 			gwnum	*v, *iv;
 			stop_reason = eds_gen_next_row (&gen, &v, &iv);
@@ -7663,17 +7697,20 @@ int ecm_eds_stage2 (
 	vals = eds_alloc (&ctx, n);
 	if (vals == NULL) goto oom;
 	for (int64_t j = 0; j < n; j++) dbltogw (gwdata, 1.0, vals[j]);
-	for (int jt = -(qs[0] - 2); jt <= qs[0] - 2; jt += 2) {
-		int64_t	t = (D / qs[0]) * jt;
+	{	// All q1-1 progressions psi_{-t + nu*D} in lockstep
+		int64_t	x0s[EDS_MAX_G];
+		int	G = 0;
+		for (int jt = -(qs[0] - 2); jt <= qs[0] - 2; jt += 2) x0s[G++] = -(D / qs[0]) * jt;
 		eds_gen	gen;
 		int	lb = 0;
 		while ((4 << (lb + 1)) <= n) lb++;
-		stop_reason = eds_gen_init (&ctx, &gen, -t, -n / 2, lb);
-		for (int64_t j = 0; !stop_reason && ecmdata->factor == NULL && j < n; ) {
+		stop_reason = eds_gen_init (&ctx, &gen, G, x0s, -n / 2, lb);
+		for (int64_t j = 0; !stop_reason && ecmdata->factor == NULL && j < n; j += gen.B) {
 			gwnum	*v, *iv;
 			stop_reason = eds_gen_next_row (&gen, &v, &iv);
 			if (stop_reason || ecmdata->factor != NULL) break;
-			for (int i = 0; i < gen.B && j < n; i++, j++) gwmul3 (gwdata, vals[j], v[i], vals[j], GWMUL_FFT_S12);
+			for (int g = 0; g < G; g++) for (int i = 0; i < gen.B && j + i < n; i++)
+				gwmul3 (gwdata, vals[j+i], v[g*gen.B + i], vals[j+i], GWMUL_FFT_S12);
 		}
 		eds_gen_free (&gen);
 		if (stop_reason || ecmdata->factor != NULL) goto done;
@@ -7695,10 +7732,20 @@ int ecm_eds_stage2 (
 		eds_free (&ctx, vals, n); vals = NULL;
 		newvals = eds_alloc (&ctx, n2);
 		if (newvals == NULL) goto oom;
-		for (int jt = -(q - 2); jt <= q - 2; jt += 2) {
-			int64_t	t = (D / q) * jt;
-			stop_reason = eds_shift (&ctx, src, n, -t - (n2 / 2) * D, n2, L, log2B, newvals, jt == -(q - 2), NULL, NULL);
-			if (stop_reason || ecmdata->factor != NULL) { eds_free (&ctx, newvals, n2); goto done; }
+		{	// The q-1 shifts run in lockstep, in groups sized so their kernels and rings fit in about 3K gwnums
+			int64_t	x0s[EDS_MAX_G];
+			int	nshifts = 0;
+			for (int jt = -(q - 2); jt <= q - 2; jt += 2) x0s[nshifts++] = -(D / q) * jt - (n2 / 2) * D;
+			int64_t	Lc = (L < n2) ? L : n2;
+			int64_t	per_shift = (n + Lc) + n / 2 + n + 2 * Lc;
+			int	group = (int) ((3 * K) / per_shift);
+			if (group < 1) group = 1;
+			if (group > EDS_MAX_G) group = EDS_MAX_G;
+			for (int g0 = 0; g0 < nshifts; g0 += group) {
+				int G = (nshifts - g0 < group) ? nshifts - g0 : group;
+				stop_reason = eds_shift (&ctx, src, n, G, x0s + g0, n2, L, log2B, newvals, g0 == 0, NULL, NULL);
+				if (stop_reason || ecmdata->factor != NULL) { eds_free (&ctx, newvals, n2); goto done; }
+			}
 		}
 		eds_free (&ctx, src, n); src = NULL;
 		vals = newvals;
@@ -7734,7 +7781,8 @@ int ecm_eds_stage2 (
 		ecmdata->gg = gwalloc (gwdata);
 		if (ecmdata->gg == NULL) goto oom;
 		dbltogw (gwdata, 1.0, ecmdata->gg);
-		stop_reason = eds_shift (&ctx, src, K, M + m0 * D, m1 - m0, L, log2B, NULL, FALSE, ecmdata->gg, eds_main_progress);
+		int64_t	x0main = M + m0 * D;
+		stop_reason = eds_shift (&ctx, src, K, 1, &x0main, m1 - m0, L, log2B, NULL, FALSE, ecmdata->gg, eds_main_progress);
 		if (stop_reason || ecmdata->factor != NULL) goto done;
 		end_timer (itimer, 1);
 		sprintf (buf, "EDS main loop: %" PRId64 " giant steps, %.2f transforms/giant step, %.2f mults/giant step, %" PRIu64 " modinvs, %" PRIu64 " ladders, "
