@@ -3780,6 +3780,17 @@ winner:	if (state->read_attempt != 1) {
 		sprintf (buf, ALTSAVE_MSG, state->current_filename);
 		OutputBoth (state->thread_num, buf);
 	}
+
+/* A .write file is the only save file when a crash or power loss came after the first save file was completely written but before it was */
+/* renamed (or after every other save file was lost).  Resume from it as the save file it would have become.  Otherwise the next save opens */
+/* the same .write file and truncates it, and until that save completes the work unit has no valid save file. */
+
+	if (strcmp (state->current_filename + strlen (state->base_filename), ".write") == 0 && ! fileExists (state->base_filename)) {
+		sprintf (buf, "Renaming %s to %s\n", state->current_filename, state->base_filename);
+		OutputBoth (state->thread_num, buf);
+		if (rename (state->current_filename, state->base_filename) == 0)
+			strcpy (state->current_filename, state->base_filename);
+	}
 	state->a_save_file_existed = 1;
 	if (state->read_attempt < 50) state->a_non_bad_save_file_existed = 1;
 	return (TRUE);
