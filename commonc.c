@@ -7317,7 +7317,10 @@ void timed_events_scheduler (void *arg)
 				break;
 			case TE_COMM_SERVER:	/* Retry communication with server event */
 				timed_events[i].active = FALSE;
-				gwthread_create (&COMMUNICATION_THREAD, &communicateWithServer, NULL);
+				// Start the thread the way every other caller does: hold SPOOL_FILE_MUTEX and do nothing if a communication thread is already active
+				gwmutex_lock (&SPOOL_FILE_MUTEX);
+				if (!COMMUNICATION_THREAD) gwthread_create (&COMMUNICATION_THREAD, &communicateWithServer, NULL);
+				gwmutex_unlock (&SPOOL_FILE_MUTEX);
 				break;
 			case TE_COMM_KILL:	/* Kill hung communication thread */
 				timed_events[i].active = FALSE;
