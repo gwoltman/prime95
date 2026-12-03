@@ -1577,6 +1577,11 @@ void nameAndReadIniFiles (
 		add_timed_event (TE_BENCH, seconds);
 	}
 
+/* Init the event that triggers proof uploads without waiting for the next hourly check.  It is signalled by the communication thread and by */
+/* the Options/Resource Limits dialog whether or not the proof uploading thread was started, so it must always be initialized. */
+
+	gwevent_init (&PROOF_UPLOAD_EVENT);
+
 /* Start the proof uploading thread */
 
 	if (IniSectionGetInt (INI_FILE, SEC_PrimeNet, KEY_ProofUploads, 1))
@@ -7437,10 +7442,6 @@ void proofUploader (void *arg)
 {
 	char	proof_files[50][512];		// We can send up to 50 proof files
 	int	i, minutes_to_wait, minutes_to_start, num_proof_files;
-
-/* Init event that triggers proof uploads without waiting for next hourly check */
-
-	gwevent_init (&PROOF_UPLOAD_EVENT);
 
 /* Loop forever, waking up once an hour */
 
