@@ -2102,8 +2102,9 @@ void start_one_worker (
 	}
 	ACTIVE_WORKERS[thread_num] = 1;
 
-	// Restart the worker
-	restart_one_waiting_worker (thread_num, RESTART_USER_START);
+	// Restart the worker.  A worker that was stopped while it was waiting for work may not have noticed the stop and still be waiting for work,
+	// so wake it there too.  restart_workers_waiting_for_memory skips stopped workers, so it may have missed a memory restart while stopped.
+	restart_one_waiting_worker (thread_num, RESTART_USER_START | RESTART_WORK_AVAILABLE);
 }
 
 void stop_one_worker (
