@@ -3087,7 +3087,16 @@ again:	clearThreadHandleArray ();
 		OutputStr (MAIN_THREAD_NUM, "Error rereading INI files.\n");
 		return;
 	}
-	if (LAUNCH_TYPE == LD_CONTINUE) ld->num_threads = NUM_WORKERS;
+	if (LAUNCH_TYPE == LD_CONTINUE) {
+
+/* If the number of workers went up, run the new workers too.  mark_workers_active only marked the workers that existed when the */
+/* user chose Test/Continue, so a new worker would otherwise stop at once as if the user had stopped it.  It would also be beyond */
+/* WORKERS_ACTIVE, where Test/Continue cannot start it. */
+
+		for (tnum = WORKERS_ACTIVE; tnum < NUM_WORKERS; tnum++) ACTIVE_WORKERS[tnum] = 1;
+		ld->num_threads = NUM_WORKERS;
+		WORKERS_ACTIVE = NUM_WORKERS;
+	}
 
 /* Initialize flags that cause the workers to stop at the appropriate time */
 
