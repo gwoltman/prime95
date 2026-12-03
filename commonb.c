@@ -2124,6 +2124,7 @@ void stop_one_worker (
 void implement_stop_one_worker (
 	int	thread_num)
 {
+	int	no_wait;
 
 /* If some race condition has caused the worker active flag */
 /* to be set, then do not wait for an event. */
@@ -2140,14 +2141,17 @@ void implement_stop_one_worker (
 
 	set_memory_usage (thread_num, 0, 0);
 
-/* Initialize and then wait for the event */
+/* Initialize and then wait for the event.  start_one_worker sets ACTIVE_WORKERS and then signals the event only if it is already */
+/* initialized, and so do ESC and the restart requests.  A request that arrives before we initialize the event signals nothing, so look for one */
+/* once it is initialized and, if there is one, do not wait. */
 
 	gwevent_init (&USER_START_OR_STOP[thread_num]);
 	gwevent_reset (&USER_START_OR_STOP[thread_num]);
 	gwmutex_lock (&EVENT_MUTEX);
 	USER_START_OR_STOP_INITIALIZED[thread_num] = 1;
+	no_wait = ACTIVE_WORKERS[thread_num] || WORKERS_STOPPING || STOP_FOR_RESTART || STOP_FOR_REREAD_INI;
 	gwmutex_unlock (&EVENT_MUTEX);
-	gwevent_wait (&USER_START_OR_STOP[thread_num], 0);
+	if (! no_wait) gwevent_wait (&USER_START_OR_STOP[thread_num], 0);
 	gwmutex_lock (&EVENT_MUTEX);
 	USER_START_OR_STOP_INITIALIZED[thread_num] = 0;
 	gwevent_destroy (&USER_START_OR_STOP[thread_num]);
