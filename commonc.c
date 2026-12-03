@@ -5295,17 +5295,18 @@ void UpdateEndDates (void)
 
 /* Write a message to the spool file */
 
-void spoolMessage (
+int spoolMessage (			/* Returns TRUE if the message is in the spool file, FALSE if it could not be written */
 	short	msgType,
 	void	*msg)
 {
 	int	fd;
 	unsigned long magicnum, version;
 	unsigned long header_word;
+	int	spool_empty;
 
 /* If we're not using primenet, ignore this call */
 
-	if (!USE_PRIMENET) return;
+	if (!USE_PRIMENET) return (TRUE);
 
 /* Obtain mutex before accessing spool file */
 
@@ -5317,16 +5318,17 @@ void spoolMessage (
 	if (fd < 0) {
 		LogMsg ("ERROR: Unable to open spool file.\n");
 		gwmutex_unlock (&SPOOL_FILE_MUTEX);
-		return;
+		return (FALSE);
 	}
 
 /* If the file is empty, write the spool file header */
 
-	if (!read_long (fd, &magicnum, NULL)) {
-		write_long (fd, SPOOL_FILE_MAGICNUM, NULL);
-		write_long (fd, SPOOL_FILE_VERSION, NULL);
-		write_long (fd, 0, NULL);
-		write_long (fd, 0, NULL);
+	spool_empty = !read_long (fd, &magicnum, NULL);
+	if (spool_empty) {
+		if (!write_long (fd, SPOOL_FILE_MAGICNUM, NULL) ||
+		    !write_long (fd, SPOOL_FILE_VERSION, NULL) ||
+		    !write_long (fd, 0, NULL) ||
+		    !write_long (fd, 0, NULL)) goto write_error;
 		header_word = 0;
 	}
 
@@ -5340,8 +5342,7 @@ void spoolMessage (
 		_close (fd);
 		gwmutex_unlock (&SPOOL_FILE_MUTEX);
 		salvageCorruptSpoolFile ();
-		spoolMessage (msgType, msg);
-		return;
+		return (spoolMessage (msgType, msg));
 	}
 
 /* If this is a message telling us to check if enough work is queued up, */
@@ -5382,7 +5383,7 @@ void spoolMessage (
 /* Write the new header word */
 
 	_lseek (fd, SPOOL_FILE_HEADER_OFFSET, SEEK_SET);
-	write_long (fd, header_word, NULL);
+	if (!write_long (fd, header_word, NULL)) goto write_error;
 
 /* Write out a full message */
 
@@ -5392,10 +5393,14 @@ void spoolMessage (
 	    msgType == PRIMENET_BENCHMARK_DATA) {
 		char	buf[1024];
 		short	datalen;
+		char	*record;
+		long	append_offset;
+		int	written;
 
 /* Skip the remaining messages */
 
 		while (_read (fd, buf, sizeof (buf)));
+		append_offset = (long) _lseek (fd, 0, SEEK_CUR);
 
 /* Append the latest message */
 
@@ -5405,10 +5410,20 @@ void spoolMessage (
 			  sizeof (struct primenetBenchmarkData);
 		// Temporarily undo the ugly msgType hack for sending interim residues
 		if (msgType == -PRIMENET_ASSIGNMENT_PROGRESS) msgType = PRIMENET_ASSIGNMENT_PROGRESS;
-		(void) _write (fd, &msgType, sizeof (short));
-		if (msgType == PRIMENET_ASSIGNMENT_PROGRESS) msgType = -PRIMENET_ASSIGNMENT_PROGRESS;
-		(void) _write (fd, &datalen, sizeof (short));
-		(void) _write (fd, msg, datalen);
+
+// Write the whole record with one write.  If the write fails, cut the file back to where the record began so that a partial record cannot make the
+// messages after it unreadable.
+		record = (char *) malloc (2 * sizeof (short) + datalen);
+		if (record == NULL) goto write_error;
+		memcpy (record, &msgType, sizeof (short));
+		memcpy (record + sizeof (short), &datalen, sizeof (short));
+		memcpy (record + 2 * sizeof (short), msg, datalen);
+		written = _write (fd, record, 2 * sizeof (short) + datalen);
+		free (record);
+		if (written != (int) (2 * sizeof (short) + datalen)) {
+			_chsize_s (fd, append_offset);
+			goto write_error;
+		}
 	}
 
 /* Close the spool file */
@@ -5431,6 +5446,17 @@ void spoolMessage (
 /* Release mutex before accessing spool file */
 
 	gwmutex_unlock (&SPOOL_FILE_MUTEX);
+	return (TRUE);
+
+/* The spool file could not be written, most likely because the disk is full.  If we just created the spool file, delete the partial header so */
+/* that the next message starts a new spool file. */
+
+write_error:
+	if (spool_empty) _chsize_s (fd, 0);
+	_close (fd);
+	gwmutex_unlock (&SPOOL_FILE_MUTEX);
+	OutputBoth (MAIN_THREAD_NUM, "ERROR: Unable to write to the spool file.  The message was not saved.\n");
+	return (FALSE);
 }
 
 /* Copy an existing results file to the spool file */

@@ -548,7 +548,7 @@ void UpdateEndDates (void);
 void ConditionallyUpdateEndDates (void);
 #define MSG_CHECK_WORK_QUEUE		998
 #define MSG_QUIT_GIMPS			999
-void spoolMessage (short, void *);
+int spoolMessage (short, void *);
 void spoolExistingResultsFile (void);
 int unreserve (unsigned long);
 void salvageCorruptSpoolFile (void);
