@@ -3573,6 +3573,8 @@ check_stop_code:
 
 /* Output a message saying this worker is waiting for work */
 
+	int	stop_requested;
+
 	title (thread_num, "Waiting for work");
 	OutputStr (thread_num, "No work to do at the present time.  Waiting.\n");
 	ChangeIcon (thread_num, IDLE_ICON);
@@ -3581,10 +3583,14 @@ check_stop_code:
 /* the spooled message.  The event latches a signal, but only once it is armed -- signalling it any earlier is a no-op and would */
 /* leave us asleep for the full timeout with a restart request pending. */
 
+/* A request that came before we armed the event (ESC, a restart, or a memory change) signalled nothing, so it is still pending in its flag. */
+/* Look for those flags once the event is armed and do not wait if one is set, since nothing will signal us for it again. */
+
 	gwevent_init (&WORK_AVAILABLE_OR_STOP[thread_num]);
 	gwevent_reset (&WORK_AVAILABLE_OR_STOP[thread_num]);
 	gwmutex_lock (&EVENT_MUTEX);
 	WORK_AVAILABLE_OR_STOP_INITIALIZED[thread_num] = 1;
+	stop_requested = WORKERS_STOPPING || STOP_FOR_RESTART || STOP_FOR_REREAD_INI || STOP_FOR_MEM_CHANGED[thread_num];
 	gwmutex_unlock (&EVENT_MUTEX);
 
 /* Set memory usage to zero */
@@ -3600,7 +3606,7 @@ check_stop_code:
 /* OR user entering new work via the dialog boxes OR the discovery of a .add */
 /* file OR wait for a thread stop event (like ESC or shutdown). */
 
-	gwevent_wait (&WORK_AVAILABLE_OR_STOP[thread_num], 3600);
+	if (! stop_requested) gwevent_wait (&WORK_AVAILABLE_OR_STOP[thread_num], 3600);
 	gwmutex_lock (&EVENT_MUTEX);
 	WORK_AVAILABLE_OR_STOP_INITIALIZED[thread_num] = 0;
 	gwevent_destroy (&WORK_AVAILABLE_OR_STOP[thread_num]);
