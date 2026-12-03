@@ -1567,6 +1567,8 @@ typedef struct {
 	int32_t	required_missing; /* When B2_start exceeds B1, primes are moved to first_missing_prime * prime.  If a save file is created mid-stage 2 */
 				/* then resuming must pick a D value that does not eliminate multiples of first_missing_prime. */ 
 	pmhandle polydata;	/* Polymult data structure */
+	bool	stage2_eds;	/* TRUE if the polymult stage 2 is the experimental EDS stage 2 */
+	int	eds_log2B;	/* EDS: log2 of the progression row width chosen by the costing */
 	uint64_t poly_size;	/* Size of F(X), G(X), H(X) polynomials */
 	gwarray	polyF;		/* Array of coefficients for poly F(X) */
 	gwarray	polyR;		/* Array of coefficients for poly 1/F(X), coefficients need to be negated */
@@ -5520,9 +5522,13 @@ struct ecm_stage2_cost_data {
 	int	TWO_FFT_STAGE2;	/* 2 vs. 4 FFT implementation */
 	int	E;		/* In 2-FFT stage 2, number of D sections pooled for a single modular inverse */
 	int	Ftree_polys_in_mem; /* If there is excess memory available, we can save Ftree polys in memory rather than on disk or rebuilding. */
+	bool	eds;		/* TRUE if the polymult stage 2 plan is the EDS stage 2 rather than the product/remainder tree stage 2 */
+	int	eds_log2B;	/* EDS: log2 of the progression row width (terms per modular inverse) */
 };
 
-double eds_stage2_cost (gwhandle *gwdata, uint64_t B1, uint64_t B2, uint64_t numvals, int threads, double modinv_cost, uint64_t *numvals_used);
+double eds_stage2_cost (gwhandle *gwdata, uint64_t B1, uint64_t B2, uint64_t numvals, int threads, double modinv_cost, uint64_t *numvals_used, int *log2B);
+bool eds_stage2_allowed (double bit_length, uint64_t B1, uint64_t B2);
+static thread_local bool eds_costing_tree_only = FALSE;	/* Set while ecm_stage2_cost costs the tree stage 2 for comparison with EDS */
 
 double ecm_stage2_cost (
 	void	*data)		/* ECM specific costing data */
@@ -5532,6 +5538,10 @@ double ecm_stage2_cost (
 	int	beste;		/* The best E value when using mQx pooling */
 	double	numgcdsections;
 	double	cost, cost_modinv;
+	struct ecm_stage2_cost_data tree_plan;	/* The tree stage 2 plan when EDS is also costed */
+	double	tree_efficiency = -1.0;
+
+	cost_data->eds = FALSE;
 
 /* Prime pairing and poly mult stage 2 requires completely different cost functions. */
 /* First estimate the stage 2 costs using prime pairing. */
@@ -5787,12 +5797,25 @@ double ecm_stage2_cost (
 	    cost += cost_modinv;
 	}
 
-/* Experimental EDS stage 2 cost (replaces the polymult cost when EcmEDSStage2 is set) */
+/* Experimental EDS stage 2.  Where it is allowed, cost both the tree stage 2 and EDS and keep the more efficient plan. */
+/* EcmEDSStage2=1 lets the costing choose, EcmEDSStage2=2 uses EDS whenever it is allowed. */
 
-	else if (IniGetInt (INI_FILE, "EcmEDSStage2", 0)) {
+	else if (!eds_costing_tree_only && IniGetInt (INI_FILE, "EcmEDSStage2", 0) &&
+		 eds_stage2_allowed (cost_data->c.gwdata != NULL ? cost_data->c.gwdata->bit_length : 0.0, cost_data->c.B1, cost_data->c.B2)) {
+		if (IniGetInt (INI_FILE, "EcmEDSStage2", 0) != 2) {
+			tree_plan = *cost_data;
+			eds_costing_tree_only = TRUE;
+			tree_efficiency = ecm_stage2_cost (&tree_plan);
+			eds_costing_tree_only = FALSE;
+		}
 		cost = eds_stage2_cost (cost_data->c.gwdata, cost_data->c.B1, cost_data->c.B2, cost_data->c.numvals, cost_data->c.stage2_threads, cost_data->c.modinv_cost,
-					&cost_data->c.stage2_numvals);
-		if (cost < 0.0) return (-1.0);
+					&cost_data->c.stage2_numvals, &cost_data->eds_log2B);
+		if (cost < 0.0) {
+			if (tree_efficiency < 0.0) return (-1.0);
+			*cost_data = tree_plan;
+			return (tree_efficiency);
+		}
+		cost_data->eds = TRUE;
 		cost_data->c.est_init_transforms = 0.0;
 		cost_data->c.est_stage2_transforms = cost;
 		cost_data->c.est_init_polymult = cost_data->c.est_stage2_polymult = 0.0;
@@ -5954,6 +5977,13 @@ if (Ftree_polys_in_mem + more_Ftree_polys_in_mem > num_Ftree_polys - 1) more_Ftr
 /* Calculate and return the efficiency which is ECM curve "value" divided by total cost of running the curve */
 
 	cost_data->c.efficiency = kruppa_adjust (cost_data->c.B2_start + cost_data->c.numDsections * cost_data->c.D, cost_data->c.B1) / cost_data->c.total_cost;
+
+/* If the tree stage 2 was costed for comparison with EDS and is more efficient, return its plan */
+
+	if (cost_data->eds && tree_efficiency > cost_data->c.efficiency) {
+		*cost_data = tree_plan;
+		return (tree_efficiency);
+	}
 	return (cost_data->c.efficiency);
 }
 
@@ -6250,6 +6280,8 @@ double ecm_stage2_impl (
 		ecmdata->poly_size = cost_data.c.numrels;
 		ecmdata->Ftree_polys_in_mem = cost_data.Ftree_polys_in_mem;
 	}
+	ecmdata->stage2_eds = (ecmdata->stage2_type == ECM_STAGE2_POLYMULT && cost_data.eds);
+	ecmdata->eds_log2B = cost_data.eds_log2B;
 
 /* Output data regarding our cost estimates so user can make adjustments when our estimates are wildly off the mark */
 
@@ -6886,6 +6918,11 @@ static double stage2_cpu_start = 0.0;
 +---------------------------------------------------------------------*/
 
 #define EDS_MAX_LOG2B	24
+// Where EDS cannot win, it is not costed at all (which also keeps stage 2 planning fast).  From 16-thread runs on a Zen 5 laptop with
+// 32 GB at B1=1M: EDS only beat the tree stage 2 at B2 of several thousand times B1, and per curve-hour it was about +8% at 108K bits
+// (B1=3M), break-even at 250K and 500K bits, and -18% at 1M bits, where modular inverses take over half of its setup.
+#define EDS_MIN_B2_MULT	1000.0		/* Do not cost EDS when B2 < EDS_MIN_B2_MULT * B1 (prime.txt EdsMinB2Mult) */
+#define EDS_MAX_BITS	600000.0	/* Do not cost EDS for numbers larger than this many bits (prime.txt EdsMaxBits) */
 
 typedef struct {
 	ecmhandle *ecmdata;
@@ -6900,6 +6937,12 @@ typedef struct {
 	uint64_t ladders, modinvs, mults, polymults;	/* Stats */
 	double	tm[4];		/* Timers: 0 = polymult */
 	int	nthreads;	/* Number of polymult helper threads (including the main thread) */
+	double	allowable_maxerr; /* Roundoff error limit (the same one the rest of ECM uses) */
+	bool	roundoff_error;	/* Set when a roundoff or SUMOUT error was detected */
+	int64_t	M, D_main, m0, zmax;	/* Main loop giant steps are M + m*D for m >= m0 */
+	uint64_t C_start;	/* Primes below this were done before this run (B1, or C_done from a save file) */
+	gwarray	main_acc;	/* Main loop per-thread accumulators (folded into gg when a save file is written) */
+	time_t	last_output, last_title;
 	bool	pre_fft;	/* Pre-FFT the sources of a shift */
 	gwnum	seginv[64], segtmp[64], segtot[64];	/* Batch inversion segment temporaries */
 	gwnum	scanoff[64];	/* Prefix product segment offsets */
@@ -6917,6 +6960,13 @@ static void eds_free (eds_ctx *ctx, gwarray a, int64_t n)
 	if (a == NULL) return;
 	gwfree_array (ctx->gwdata, a);
 	ctx->cur_gwnums -= n;
+}
+
+/* Check for roundoff and SUMOUT errors the same way the rest of ECM does.  Returns TRUE (and remembers it) if there was an error. */
+static bool eds_error (eds_ctx *ctx)
+{
+	if (gw_test_for_error (ctx->gwdata) || gw_get_maxerr (ctx->gwdata) > ctx->allowable_maxerr) ctx->roundoff_error = TRUE;
+	return (ctx->roundoff_error);
 }
 
 /* Set ecmdata->factor from the gcd of a non-invertible mpz value */
@@ -6965,12 +7015,17 @@ static int eds_setup_curve (eds_ctx *ctx)
 	gwtogiant (gwdata, ecmdata->Ad4, g);  gtompz (g, A);
 #define MM(r,s1,s2)	mpz_mul (r, s1, s2), mpz_mod (r, r, N)
 	// x = x / z
-	if (!mpz_invert (t, z, N)) { stop_reason = eds_factor_from_mpz (ctx, z, N); goto done; }
+	if (!mpz_invert (t, z, N) && ((stop_reason = eds_factor_from_mpz (ctx, z, N)) || ecmdata->factor != NULL)) goto done;
 	MM (x, x, t);
 	// A = 4/Ad4 - 2
-	if (!mpz_invert (t, A, N)) { stop_reason = eds_factor_from_mpz (ctx, A, N); goto done; }
+	if (!mpz_invert (t, A, N) && ((stop_reason = eds_factor_from_mpz (ctx, A, N)) || ecmdata->factor != NULL)) goto done;
 	mpz_mul_ui (A, t, 4); mpz_sub_ui (A, A, 2); mpz_mod (A, A, N);
 	// d = x^3 + A x^2 + x = x (x (x + A) + 1)
+	// Save files written during stage 2 hold the normalized x (as the tree stage 2's do)
+	if (ecmdata->Qx_binary != NULL) {
+		mpztog (x, ecmdata->Qx_binary);
+		free (ecmdata->Qz_binary), ecmdata->Qz_binary = NULL;
+	}
 	mpz_add (d, x, A); MM (d, d, x); mpz_add_ui (d, d, 1); MM (d, d, x);
 	// X = d (9x + 3A)
 	mpz_mul_ui (t, x, 9); mpz_addmul_ui (t, A, 3); MM (X, d, t);
@@ -7005,7 +7060,7 @@ static int eds_setup_curve (eds_ctx *ctx)
 	MM (t, w[2], w[2]); MM (t, t, w[2]); MM (t, t, w[4]);
 	MM (u, w[3], w[3]); MM (u, u, w[3]); mpz_sub (w[5], t, u); mpz_mod (w[5], w[5], N);
 	// 1 / (2Y)
-	if (!mpz_invert (t, w[2], N)) { stop_reason = eds_factor_from_mpz (ctx, w[2], N); goto done; }
+	if (!mpz_invert (t, w[2], N) && ((stop_reason = eds_factor_from_mpz (ctx, w[2], N)) || ecmdata->factor != NULL)) goto done;
 	for (int i = 0; i < 6; i++) { mpztog (w[i], g); gianttogw (gwdata, g, ctx->W[i]); }
 	mpztog (t, g); gianttogw (gwdata, g, ctx->inv2y);
 	dbltogw (gwdata, 0.0, ctx->zero);
@@ -7445,6 +7500,7 @@ static int eds_shift (
 	} else
 		srcp = src;
 
+	ctx->main_acc = acc;
 	stop_reason = eds_gen_init (ctx, &gen, G, x0, -(n - 1), log2B);
 	if (stop_reason || ecmdata->factor != NULL) goto done;
 
@@ -7512,7 +7568,7 @@ static int eds_shift (
 					memcpy (kern[g] + kern_size - Lc, keep, (size_t) Lc * sizeof (gwnum));
 					free (keep);
 				}
-				if (gw_test_for_error (gwdata)) { stop_reason = STOP_FATAL_ERROR; goto done; }
+				if (eds_error (ctx)) { stop_reason = STOP_FATAL_ERROR; goto done; }
 				t0 += Lc;
 				if (progress != NULL) {
 					stop_reason = (*progress) (ctx, t0, L_total);
@@ -7540,6 +7596,7 @@ done:	eds_gen_free (&gen);
 		eds_free (ctx, P[g], Lalloc);
 		if (R[g] != NULL) gwfree (gwdata, R[g]);
 	}
+	ctx->main_acc = NULL;
 	eds_free (ctx, acc, ctx->nthreads);
 	eds_free (ctx, accP, (int64_t) G * ctx->nthreads);
 	return (stop_reason);
@@ -7547,20 +7604,64 @@ oom:	stop_reason = OutOfMemory (ecmdata->thread_num);
 	goto done;
 }
 
-/* Progress callback for the main loop: check for stop requests and print a progress line now and then */
+/* Main loop progress callback, called after each chunk of giant steps.  Updates the percent complete, title and progress line, and on a */
+/* stop request or save-file timer writes a save file.  The save file uses the tree stage 2's format: the accumulator plus C_done, the */
+/* bound below which every prime is done.  After giant steps m < m0 + done, every integer coprime to D below M + (m0+done)*D - zmax is. */
 static int eds_main_progress (eds_ctx *ctx, int64_t done, int64_t total)
 {
-	static time_t last = 0;
+	ecmhandle *ecmdata = ctx->ecmdata;
+	gwhandle *gwdata = ctx->gwdata;
+	int	thread_num = ecmdata->thread_num;
+	int	stop_reason;
+	bool	saving;
 	time_t	now = time (NULL);
-	ctx->ecmdata->w->pct_complete = (double) done / (double) total;
-	if (last == 0) last = now;
-	if (now - last >= 60) {
+	uint64_t C_done = (uint64_t) (ctx->M + (ctx->m0 + done) * ctx->D_main - ctx->zmax - 1);
+	if (C_done < ctx->C_start) C_done = ctx->C_start;
+	if (C_done > ecmdata->C) C_done = ecmdata->C;
+	ecmdata->C_done = C_done;
+	ecmdata->w->pct_complete = (ecmdata->C > ecmdata->B) ? (double) (C_done - ecmdata->B) / (double) (ecmdata->C - ecmdata->B) : 1.0;
+
+	if (ctx->last_title == 0 || now - ctx->last_title >= 2) {
 		char	buf[200];
-		sprintf (buf, "%s curve %" PRIu32 " EDS stage 2 at %.1f%%.\n", ctx->ecmdata->N_short_string_rep, ctx->ecmdata->curve, 100.0 * (double) done / (double) total);
-		OutputStr (ctx->ecmdata->thread_num, buf);
-		last = now;
+		sprintf (buf, "%.*f%% of %s ECM stage 2 (EDS)", (int) PRECISION, trunc_percent (ecmdata->w->pct_complete), ecmdata->N_short_string_rep);
+		title (thread_num, buf);
+		ctx->last_title = now;
 	}
-	return (stopCheck (ctx->ecmdata->thread_num));
+	if (ctx->last_output == 0) ctx->last_output = now;
+	else if (now - ctx->last_output >= IniGetInt (INI_FILE, "EdsOutputSeconds", 60)) {
+		char	buf[200];
+		sprintf (buf, "%s curve %" PRIu32 " stage 2 at B2=%" PRIu64 " [%.*f%%].\n",
+			 ecmdata->N_short_string_rep, ecmdata->curve, C_done, (int) PRECISION, trunc_percent (ecmdata->w->pct_complete));
+		OutputStr (thread_num, buf);
+		ctx->last_output = now;
+	}
+
+	saving = testSaveFilesFlag (thread_num) && IniGetInt (INI_FILE, "EcmSaveDuringStage2", 1);
+	stop_reason = stopCheck (thread_num);
+	// Test hook: write a save file and stop once this fraction of stage 2 is done (cleared so the resumed run continues)
+	if (!stop_reason && IniGetFloat (INI_FILE, "EdsTestStopAt", 0.0) > 0.0 && ecmdata->w->pct_complete >= IniGetFloat (INI_FILE, "EdsTestStopAt", 0.0)) {
+		IniWriteString (INI_FILE, "EdsTestStopAt", NULL);
+		stop_reason = STOP_ESCAPE;
+	}
+	if (stop_reason || saving) {
+		// Fold the per-thread accumulators into gg so that gg covers every completed giant step
+		if (ctx->main_acc != NULL) {
+			for (int i = 0; i < ctx->nthreads; i++) {
+				gwmul3 (gwdata, ctx->main_acc[i], ecmdata->gg, ecmdata->gg, GWMUL_FFT_S12);
+				dbltogw (gwdata, 1.0, ctx->main_acc[i]);
+			}
+		}
+		if (!eds_error (ctx)) ecm_save (ecmdata);	// Never save a possibly bad accumulator
+	}
+	return (stop_reason);
+}
+
+/* The EDS stage 2 is only costed where it might win.  Benchmarks on a Zen 5 laptop (see the commit message) set the defaults. */
+bool eds_stage2_allowed (double bit_length, uint64_t B1, uint64_t B2)
+{
+	if ((double) B2 < IniGetFloat (INI_FILE, "EdsMinB2Mult", EDS_MIN_B2_MULT) * (double) B1) return (FALSE);
+	if (bit_length > IniGetFloat (INI_FILE, "EdsMaxBits", EDS_MAX_BITS)) return (FALSE);
+	return (TRUE);
 }
 
 /* Choose D = 2M with M a product of distinct odd primes and K = phi(D) <= Kmax, minimizing the estimated work counted in progression */
@@ -7616,7 +7717,7 @@ static int eds_plan (gwhandle *gwdata, int64_t numvals, uint64_t B1, uint64_t B2
 	return (nq);
 }
 
-double eds_stage2_cost (gwhandle *gwdata, uint64_t B1, uint64_t B2, uint64_t numvals, int threads, double modinv_cost, uint64_t *numvals_used)
+double eds_stage2_cost (gwhandle *gwdata, uint64_t B1, uint64_t B2, uint64_t numvals, int threads, double modinv_cost, uint64_t *numvals_used, int *log2B)
 {
 	int	qs[16], nq;
 	int64_t	iK, iD, iL;
@@ -7637,10 +7738,14 @@ double eds_stage2_cost (gwhandle *gwdata, uint64_t B1, uint64_t B2, uint64_t num
 	double	G = ((double) B2 - (double) B1 + 2.0 * zmax) / D + 3.0;
 	double	chunks = ceil (G / L);
 	double	main_terms = chunks * L + 1.5 * K;
-	double	B = modinv_cost * 1.2 * threads;
+	// One modular inverse per row of B terms.  Aim for an inverse costing under 5% of a row (about 17 transforms a term, the row spread
+	// over all threads while the inverse runs on one), within a ninth of the memory.  The plan passes B on to ecm_eds_stage2.
+	double	B = (double) IniGetInt64 (INI_FILE, "EdsBatch", (int64_t) (modinv_cost * 1.2 * threads));
 	if (B > (double) numvals / 72.0) B = (double) numvals / 72.0;
 	if (B < 1.0) B = 1.0;
 	B = pow (2.0, floor (log2 (B)));
+	if (B > 65536.0) B = 65536.0;
+	if (log2B != NULL) *log2B = (int) log2 (B);
 	double	pc = 2.145 + 0.58 * log2 ((K + L) / 105.0);
 	if (pc < 1.0) pc = 1.0;
 	double	cost = main_terms * 17.0 + init_terms * 22.0 + (progressions * 4.0 + 3.0 * log2 (B)) * 3600.0 +
@@ -7656,8 +7761,12 @@ double eds_stage2_cost (gwhandle *gwdata, uint64_t B1, uint64_t B2, uint64_t num
 }
 
 /* The EDS stage 2.  On entry ecmdata->QD holds the stage 1 point and Ad4 the curve.  On success ecmdata->gg holds the product for the GCD. */
+/* When continuing from a stage 2 save file, ecmdata->C_done says how far stage 2 got and ecmdata->gg_binary holds its accumulator. */
+/* A roundoff error sets *roundoff_error; the caller then takes ECM's usual error path (back to the save file, larger FFT). */
 int ecm_eds_stage2 (
-	ecmhandle *ecmdata)
+	ecmhandle *ecmdata,
+	double	allowable_maxerr,
+	bool	*roundoff_error)
 {
 	gwhandle *gwdata = &ecmdata->gwdata;
 	eds_ctx	ctx;
@@ -7674,6 +7783,8 @@ int ecm_eds_stage2 (
 	memset (&ctx, 0, sizeof (ctx));
 	ctx.ecmdata = ecmdata;
 	ctx.gwdata = gwdata;
+	ctx.allowable_maxerr = allowable_maxerr;
+	*roundoff_error = FALSE;
 	start_timer_from_zero (itimer, 0);
 
 /* Pick D.  Memory: init peaks near 4.25K + 3L gwnums, the main loop near 3K + 2L, plus the generator's 9B. */
@@ -7681,23 +7792,15 @@ int ecm_eds_stage2 (
 	nq = eds_plan (gwdata, (int64_t) ecmdata->stage2_numvals, ecmdata->B, ecmdata->C, qs, &K, &D, &L);
 	M = D / 2;
 	ctx.D = D;
-	log2B = 0;
-	{
-		// One modular inverse per row of B terms.  A term costs about 17 transforms and a modular inverse about 570*ln(bits)-6188
-		// (at least 125) transforms, done by one thread while the row is spread over all threads.  Aim for an inverse costing under
-		// 5% of a row, within a ninth of the stage 2 memory.
-		double	modinv_cost = 570.16 * log (gwdata->bit_length) - 6188.4;
-		if (modinv_cost < 125.0) modinv_cost = 125.0;
-		int64_t	B = IniGetInt64 (INI_FILE, "EdsBatch", (int64_t) (modinv_cost * 1.2 * (double) ecmdata->polydata.num_threads));
-		int64_t	Bmem = (int64_t) ecmdata->stage2_numvals / 9;		// stage2_numvals already includes the 9B for the planned B
-		if (B > Bmem && !IniGetInt64 (INI_FILE, "EdsBatch", 0)) B = Bmem;
-		while ((2 << log2B) <= B && log2B < 16) log2B++;
-	}
+	log2B = ecmdata->eds_log2B;		// Row width chosen by the costing, which also budgeted its memory
 	zmax = 0;
 	for (int i = 0; i < nq; i++) zmax += (D / qs[i]) * (qs[i] - 2);
-	m0 = ((int64_t) ecmdata->B - zmax - M) / D - 1;
+	// Start at B1, or where a stage 2 save file left off
+	ctx.C_start = (ecmdata->state >= ECM_STATE_STAGE2 && ecmdata->C_done > ecmdata->B) ? ecmdata->C_done : ecmdata->B;
+	m0 = ((int64_t) ctx.C_start - zmax - M) / D - 1;
 	if (m0 < 0) m0 = 0;
 	m1 = ((int64_t) ecmdata->C + zmax - M) / D + 2;
+	ctx.M = M; ctx.D_main = D; ctx.m0 = m0; ctx.zmax = zmax;
 	gwset_polymult_safety_margin (gwdata, polymult_safety_margin (K, K + L - 1));
 
 	sprintf (buf, "EDS stage 2: D=%" PRId64 " (", D);
@@ -7800,6 +7903,7 @@ int ecm_eds_stage2 (
 		eds_free (&ctx, src, n); src = NULL;
 		vals = newvals;
 		n = n2;
+		if (eds_error (&ctx)) goto done;
 		stop_reason = stopCheck (ecmdata->thread_num);
 		if (stop_reason) goto done;
 	}
@@ -7828,12 +7932,23 @@ int ecm_eds_stage2 (
 		uint64_t fft0 = gw_get_fft_count (gwdata), ladders0 = ctx.ladders, modinvs0 = ctx.modinvs, mults0 = ctx.mults;
 		double	poly0 = timer_value (ctx.tm, 0);
 		start_timer_from_zero (itimer, 1);
+		if (eds_error (&ctx)) goto done;
 		ecmdata->gg = gwalloc (gwdata);
 		if (ecmdata->gg == NULL) goto oom;
-		dbltogw (gwdata, 1.0, ecmdata->gg);
+		// Continue the accumulator from a stage 2 save file, if any
+		if (ecmdata->gg_binary != NULL) {
+			gianttogw (gwdata, ecmdata->gg_binary, ecmdata->gg);
+			free (ecmdata->gg_binary), ecmdata->gg_binary = NULL;
+		} else
+			dbltogw (gwdata, 1.0, ecmdata->gg);
+		// From here on save files are stage 2 save files (the tree stage 2's format: C_done and the accumulator)
+		ecmdata->state = ECM_STATE_STAGE2;
+		ecmdata->required_missing = 0;
+		ecmdata->C_done = ctx.C_start;
 		int64_t	x0main = M + m0 * D;
 		stop_reason = eds_shift (&ctx, src, K, 1, &x0main, m1 - m0, L, log2B, NULL, FALSE, ecmdata->gg, eds_main_progress);
-		if (stop_reason || ecmdata->factor != NULL) goto done;
+		if (stop_reason || ecmdata->factor != NULL || ctx.roundoff_error) goto done;
+		ecmdata->C_done = ecmdata->C;
 		end_timer (itimer, 1);
 		sprintf (buf, "EDS main loop: %" PRId64 " giant steps, %.2f transforms/giant step, %.2f mults/giant step, %" PRIu64 " modinvs, %" PRIu64 " ladders, "
 			 "polymult %.3f sec, peak %" PRId64 " gwnums (%.1f MB). Time: %.3f sec.\n",
@@ -7861,6 +7976,7 @@ done:	eds_free (&ctx, src, K);
 	gwfree (gwdata, ctx.inv2y); gwfree (gwdata, ctx.zero); gwfree (gwdata, ctx.scratch);
 	for (int i = 0; i < 64; i++) { gwfree (gwdata, ctx.seginv[i]); gwfree (gwdata, ctx.segtmp[i]); gwfree (gwdata, ctx.scanoff[i]); }
 	for (int i = 0; i < EDS_MAX_LOG2B; i++) { gwfree (gwdata, ctx.alpha[i]); gwfree (gwdata, ctx.beta[i]); }
+	if (ctx.roundoff_error) { *roundoff_error = TRUE; stop_reason = 0; }
 	return (stop_reason);
 oom:	stop_reason = OutOfMemory (ecmdata->thread_num);
 	goto done;
@@ -9094,7 +9210,7 @@ OutputStr (thread_num, buf); }
 		char	planbuf[4400];
 		for (char *p = msgbuf; *p; p++) if (*p == '\n') *p = ' ';
 		sprintf (planbuf, "PLAN type=%s N=%s B1=%" PRIu64 " B2=%" PRIu64 " worth=%.4f efficiency=%.1f stage2/stage1=%.4f fftlen=%lu numvals=%" PRIu64 " D=%" PRIu32 " poly=%" PRIu64 " threads=%d :: %s\n",
-			 IniGetInt (INI_FILE, "EcmEDSStage2", 0) && ecmdata.stage2_type == ECM_STAGE2_POLYMULT ? "eds" : ecmdata.stage2_type == ECM_STAGE2_POLYMULT ? "poly" : "pair",
+			 ecmdata.stage2_eds && ecmdata.stage2_type == ECM_STAGE2_POLYMULT ? "eds" : ecmdata.stage2_type == ECM_STAGE2_POLYMULT ? "poly" : "pair",
 			 ecmdata.N_short_string_rep, ecmdata.B, ecmdata.C, kruppa_adjust (ecmdata.C, ecmdata.B), best_efficiency, ecmdata.est_stage2_stage1_ratio,
 			 gwfftlen (&ecmdata.gwdata), ecmdata.stage2_numvals, ecmdata.D, ecmdata.poly_size, ecmdata.stage2_threads, msgbuf);
 		writeResults (planbuf);
@@ -9914,9 +10030,11 @@ ecm_polymult:
 
 // Experimental EDS stage 2 (undocumented opt-in)
 
-	if (IniGetInt (INI_FILE, "EcmEDSStage2", 0)) {
+	if (ecmdata.stage2_eds) {
 		end_sieve (ecmdata.sieve_info), ecmdata.sieve_info = NULL;
-		stop_reason = ecm_eds_stage2 (&ecmdata);
+		bool	roundoff_error;
+		stop_reason = ecm_eds_stage2 (&ecmdata, allowable_maxerr, &roundoff_error);
+		if (roundoff_error) goto err;
 		if (stop_reason) goto possible_lowmem;
 		if (ecmdata.factor != NULL) {
 			ecmdata.state = ECM_STATE_STAGE2;
@@ -10943,7 +11061,7 @@ stage2_done:
 	end_timer (&stage2_timer, 0);
 	if (IniGetInt (INI_FILE, "EcmStage2TimingResults", 0)) {
 		sprintf (buf, "S2TIMING type=%s N=%s curve=%" PRIu32 " B1=%" PRIu64 " B2=%" PRIu64 " time=%.3f cpu=%.3f transforms=%" PRIu64 " memMB=%u fftlen=%lu threads=%d D=%" PRIu32 " poly=%" PRIu64 " worth=%.4f\n",
-			 IniGetInt (INI_FILE, "EcmEDSStage2", 0) && ecmdata.stage2_type == ECM_STAGE2_POLYMULT ? "eds" : ecmdata.stage2_type == ECM_STAGE2_POLYMULT ? "poly" : "pair",
+			 ecmdata.stage2_eds && ecmdata.stage2_type == ECM_STAGE2_POLYMULT ? "eds" : ecmdata.stage2_type == ECM_STAGE2_POLYMULT ? "poly" : "pair",
 			 ecmdata.N_short_string_rep, ecmdata.curve, ecmdata.B, ecmdata.C, timer_value (timers, 1), process_cpu_seconds () - stage2_cpu_start, gw_get_fft_count (&ecmdata.gwdata), memused,
 			 gwfftlen (&ecmdata.gwdata), ecmdata.stage2_threads, ecmdata.D, ecmdata.poly_size, kruppa_adjust (ecmdata.C, ecmdata.B));
 		writeResults (buf);
