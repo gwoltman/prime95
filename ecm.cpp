@@ -6902,6 +6902,7 @@ typedef struct {
 	int	nthreads;	/* Number of polymult helper threads (including the main thread) */
 	bool	pre_fft;	/* Pre-FFT the sources of a shift */
 	gwnum	seginv[64], segtmp[64], segtot[64];	/* Batch inversion segment temporaries */
+	gwnum	scanoff[64];	/* Prefix product segment offsets */
 	int64_t	cur_gwnums, peak_gwnums;	/* Memory stats */
 } eds_ctx;
 
@@ -7195,6 +7196,8 @@ static int eds_gen_init (eds_ctx *ctx, eds_gen *gen, int G, const int64_t *x0, i
 #define EDS_OP_BACK	3	/* Batch inversion: backward pass within each segment */
 #define EDS_OP_KERN	4	/* Kernel terms and ring copies for a run of terms */
 #define EDS_OP_OUT	5	/* Consume polymult outputs */
+#define EDS_OP_SCAN1	6	/* Parallel prefix product: local prefixes within each segment */
+#define EDS_OP_SCAN2	7	/* Parallel prefix product: apply each segment's offset */
 
 typedef struct {
 	eds_ctx	*ctx;
@@ -7208,6 +7211,11 @@ typedef struct {
 	// EDS_OP_KERN (work unit i is term i % len of shift i / len; shift g's terms start at vals + g * stride)
 	gwnum	*vals, *invs, **rings, **kerns, **irings;
 	int64_t	len, stride, nu0, half, nfull, kern_lo, kern_hi, kern_base;
+	// EDS_OP_KERN with P_k: ratio factors f_k = p_{k+n/2} / p_{k-n/2} go to Pf[g][tau - t0], p over the first window to accP[g * nthreads + thread]
+	gwnum	**Pf, *accP;
+	int64_t	t0k, Lck, nthreads;
+	// EDS_OP_SCAN1, EDS_OP_SCAN2 (also use n, nseg)
+	gwnum	*scan, *scanoff;
 	// EDS_OP_OUT
 	gwnum	*out, *P, *outarr, *acc;
 	int64_t	t0;
@@ -7248,8 +7256,25 @@ static void eds_helper (int helper_num, gwhandle *gwdata, void *info)
 			int64_t slot = ((nu % a->half) + a->half) % a->half;
 			if (tau >= a->kern_lo && tau <= a->kern_hi)
 				gwmul3 (gwdata, a->rings[g][slot], a->invs[e], a->kerns[g][tau - a->kern_base], GWMUL_FFT_S12);
-			if (a->irings != NULL) gwcopy (gwdata, a->invs[e], a->irings[g][((nu % a->nfull) + a->nfull) % a->nfull]);
+			if (a->irings != NULL) {
+				int64_t islot = ((nu % a->nfull) + a->nfull) % a->nfull;
+				// P_k = P_{k-1} * p_{k+n/2} / p_{k-n/2}: the ring still holds 1/p_{nu-n} = 1/p_{k-n/2}
+				if (tau >= a->t0k && tau < a->t0k + a->Lck)
+					gwmul3 (gwdata, a->vals[e], a->irings[g][islot], a->Pf[g][tau - a->t0k], GWMUL_FFT_S12);
+				// P_{-1} = product of p over [-n/2, n/2-1], gathered in per-thread accumulators
+				if (nu >= -a->half && nu < a->half)
+					gwmul3 (gwdata, a->vals[e], a->accP[g * a->nthreads + helper_num], a->accP[g * a->nthreads + helper_num], GWMUL_FFT_S12);
+				gwcopy (gwdata, a->invs[e], a->irings[g][islot]);
+			}
 			gwcopy (gwdata, a->vals[e], a->rings[g][slot]);
+		}
+		else if (a->op == EDS_OP_SCAN1) {
+			int64_t s0 = i * a->n / a->nseg, s1 = (i + 1) * a->n / a->nseg;
+			for (int64_t k = s0 + 1; k < s1; k++) gwmul3 (gwdata, a->scan[k-1], a->scan[k], a->scan[k], GWMUL_FFT_S12);
+		}
+		else if (a->op == EDS_OP_SCAN2) {
+			int64_t s0 = i * a->n / a->nseg, s1 = (i + 1) * a->n / a->nseg;
+			for (int64_t k = s0; k < s1; k++) gwmul3 (gwdata, a->scanoff[i], a->scan[k], a->scan[k], GWMUL_FFT_S1);
 		}
 		else if (a->op == EDS_OP_OUT) {
 			if (a->needP) {
@@ -7269,6 +7294,25 @@ static void eds_parallel (eds_par *a)
 	pmdata->helper_callback = &eds_helper;
 	pmdata->helper_callback_data = a;
 	polymult_launch_helpers (pmdata);
+}
+
+/* Parallel prefix product: v[k] = start * v[0] * ... * v[k] for k < n.  Uses ctx->scanoff as segment offsets. */
+static void eds_prefix_product_par (eds_ctx *ctx, gwnum start, gwnum *v, int64_t n)
+{
+	gwhandle *gwdata = ctx->gwdata;
+	int64_t	nseg = ctx->nthreads;
+	if (nseg > n / 4) nseg = n / 4;
+	if (nseg < 1) nseg = 1;
+	eds_par	a;
+	memset (&a, 0, sizeof (a));
+	a.ctx = ctx; a.scan = v; a.n = n; a.nseg = nseg; a.scanoff = ctx->scanoff; a.count = nseg;
+	a.op = EDS_OP_SCAN1;
+	eds_parallel (&a);
+	gwcopy (gwdata, start, ctx->scanoff[0]);
+	for (int64_t s = 1; s < nseg; s++) gwmul3 (gwdata, ctx->scanoff[s-1], v[s * n / nseg - 1], ctx->scanoff[s], GWMUL_FFT_S12);
+	a.op = EDS_OP_SCAN2;
+	eds_parallel (&a);
+	ctx->mults += 2 * n + nseg;
 }
 
 /* Batch inversion of n values split into segments that the helpers work on in parallel.  inv[i] = 1/v[i].  tmp needs n entries. */
@@ -7351,8 +7395,9 @@ static int eds_shift (
 	int	stop_reason = 0;
 	int	log2B;
 	eds_gen	gen;
-	gwarray	kern[EDS_MAX_G], ring[EDS_MAX_G], iring[EDS_MAX_G], out[EDS_MAX_G], P[EDS_MAX_G], acc = NULL;
-	gwnum	R[EDS_MAX_G];
+	gwarray	kern[EDS_MAX_G], ring[EDS_MAX_G], iring[EDS_MAX_G], out[EDS_MAX_G], P[EDS_MAX_G], acc = NULL, accP = NULL;
+	gwnum	R[EDS_MAX_G];			// P_{t0-1} of each shift
+	bool	have_R = FALSE;
 	gwarray	srcp = NULL;
 	int64_t	kern_size, Lalloc;
 
@@ -7379,8 +7424,12 @@ static int eds_shift (
 			P[g] = eds_alloc (ctx, Lchunk);
 			R[g] = gwalloc (gwdata);
 			if (iring[g] == NULL || P[g] == NULL || R[g] == NULL) goto oom;
-			dbltogw (gwdata, 1.0, R[g]);
 		}
+	}
+	if (needP) {
+		accP = eds_alloc (ctx, (int64_t) G * ctx->nthreads);
+		if (accP == NULL) goto oom;
+		for (int64_t i = 0; i < (int64_t) G * ctx->nthreads; i++) dbltogw (gwdata, 1.0, accP[i]);
 	}
 	if (gg != NULL) {
 		acc = eds_alloc (ctx, ctx->nthreads);
@@ -7415,21 +7464,6 @@ static int eds_shift (
 			bool	chunk_done = FALSE;
 			if (t0 + Lc - 1 - tau_i < B - i) i_end = i + (t0 + Lc - 1 - tau_i) + 1, chunk_done = TRUE;
 
-			// Running product of p over [nu-n+1, nu] (starting at -n/2+1) and P_k for k = nu - n/2.  Sequential.
-			if (needP) {
-				for (int g = 0; g < G; g++) {
-					for (int64_t j = i; j < i_end; j++) {
-						int64_t	nuj = nu + j, tau = nuj - half;
-						if (nuj >= -half + 1) {
-							gwmul3 (gwdata, R[g], vals[g*B + j], R[g], GWMUL_FFT_S12);
-							if (nuj - n >= -half + 1) gwmul3 (gwdata, R[g], iring[g][((nuj % n) + n) % n], R[g], GWMUL_FFT_S12);
-							ctx->mults += 2;
-						}
-						if (tau >= t0 && tau < t0 + Lc) gwcopy (gwdata, R[g], P[g][tau - t0]);
-					}
-				}
-			}
-
 			// Kernel K(tau) = p_tau / p_{tau+n/2}, and save p and 1/p in the rings.  Parallel over all shifts and terms.
 			{
 				eds_par	a;
@@ -7438,13 +7472,27 @@ static int eds_shift (
 				a.vals = vals + i; a.invs = invs + i; a.rings = ring; a.kerns = kern; a.irings = needP ? iring : NULL;
 				a.nu0 = nu + i; a.half = half; a.nfull = n;
 				a.kern_lo = t0 - (n - 1); a.kern_hi = t0 + Lc - 1; a.kern_base = t0 - (n - 1);
+				// P_k is the product of p over [k-n/2+1, k+n/2].  Gather the ratio factors here; a parallel prefix product at the
+				// end of the chunk turns them into P_k.
+				a.Pf = P; a.accP = accP; a.t0k = t0; a.Lck = Lc; a.nthreads = ctx->nthreads;
 				eds_parallel (&a);
-				ctx->mults += G * (i_end - i);
+				ctx->mults += G * (i_end - i) * (needP ? 2 : 1);
 			}
 			i = i_end;
 
 			// When the chunks' kernels are complete, do the polymults and consume the results, shift by shift
 			if (chunk_done) {
+				if (needP) {
+					for (int g = 0; g < G; g++) {
+						if (!have_R) {		// P_{-1} from the per-thread accumulators
+							gwcopy (gwdata, accP[g * ctx->nthreads], R[g]);
+							for (int h = 1; h < ctx->nthreads; h++) gwmul3 (gwdata, R[g], accP[g * ctx->nthreads + h], R[g], GWMUL_FFT_S12);
+						}
+						eds_prefix_product_par (ctx, R[g], P[g], Lc);
+						gwcopy (gwdata, P[g][Lc - 1], R[g]);
+					}
+					have_R = TRUE;
+				}
 				for (int g = 0; g < G; g++) {
 					start_timer (ctx->tm, 0);
 					polymult2 (&ctx->ecmdata->polydata, srcp, n, kern[g], n + Lc - 1, out[g], Lc, NULL, n + Lc - 1, n - 1, POLYMULT_CIRCULAR | POLYMULT_MULMID);
@@ -7493,6 +7541,7 @@ done:	eds_gen_free (&gen);
 		if (R[g] != NULL) gwfree (gwdata, R[g]);
 	}
 	eds_free (ctx, acc, ctx->nthreads);
+	eds_free (ctx, accP, (int64_t) G * ctx->nthreads);
 	return (stop_reason);
 oom:	stop_reason = OutOfMemory (ecmdata->thread_num);
 	goto done;
@@ -7665,8 +7714,9 @@ int ecm_eds_stage2 (
 	ctx.pre_fft = (bool) IniGetInt (INI_FILE, "EdsPreFFT", 1);
 	if (ctx.nthreads < 1) ctx.nthreads = 1;
 	if (ctx.nthreads > 64) ctx.nthreads = 64;
-	for (int i = 0; i < ctx.nthreads; i++) if ((ctx.seginv[i] = gwalloc (gwdata)) == NULL || (ctx.segtmp[i] = gwalloc (gwdata)) == NULL) goto oom;
-	ctx.cur_gwnums = ctx.peak_gwnums = 43 + 2 * ctx.nthreads;
+	for (int i = 0; i < ctx.nthreads; i++)
+		if ((ctx.seginv[i] = gwalloc (gwdata)) == NULL || (ctx.segtmp[i] = gwalloc (gwdata)) == NULL || (ctx.scanoff[i] = gwalloc (gwdata)) == NULL) goto oom;
+	ctx.cur_gwnums = ctx.peak_gwnums = 43 + 3 * ctx.nthreads;
 	stop_reason = eds_setup_curve (&ctx);
 	if (stop_reason || ecmdata->factor != NULL) goto done;
 
@@ -7809,7 +7859,7 @@ done:	eds_free (&ctx, src, K);
 	for (int i = 0; i < 6; i++) gwfree (gwdata, ctx.W[i]);
 	for (int i = 0; i < 34; i++) gwfree (gwdata, ctx.lad[i]);
 	gwfree (gwdata, ctx.inv2y); gwfree (gwdata, ctx.zero); gwfree (gwdata, ctx.scratch);
-	for (int i = 0; i < 64; i++) { gwfree (gwdata, ctx.seginv[i]); gwfree (gwdata, ctx.segtmp[i]); }
+	for (int i = 0; i < 64; i++) { gwfree (gwdata, ctx.seginv[i]); gwfree (gwdata, ctx.segtmp[i]); gwfree (gwdata, ctx.scanoff[i]); }
 	for (int i = 0; i < EDS_MAX_LOG2B; i++) { gwfree (gwdata, ctx.alpha[i]); gwfree (gwdata, ctx.beta[i]); }
 	return (stop_reason);
 oom:	stop_reason = OutOfMemory (ecmdata->thread_num);
