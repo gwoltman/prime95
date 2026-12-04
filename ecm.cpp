@@ -1469,6 +1469,7 @@ uint64_t calc_new_first_relocatable (
 
 #define ECM_STAGE2_PAIRING	0	/* Old fashioned prime pairing stage 2 */
 #define ECM_STAGE2_POLYMULT	1	/* FFT/polymult stage 2 */
+#define ECM_STAGE2_EDS		2	/* Elliptic divisibility sequence stage 2 */
 
 typedef struct {
 	gwhandle gwdata;	/* GWNUM handle */
@@ -1567,8 +1568,8 @@ typedef struct {
 	int32_t	required_missing; /* When B2_start exceeds B1, primes are moved to first_missing_prime * prime.  If a save file is created mid-stage 2 */
 				/* then resuming must pick a D value that does not eliminate multiples of first_missing_prime. */ 
 	pmhandle polydata;	/* Polymult data structure */
-	bool	stage2_eds;	/* TRUE if the polymult stage 2 is the experimental EDS stage 2 */
 	int	eds_log2B;	/* EDS: log2 of the progression row width chosen by the costing */
+	int	eds_L;		/* EDS: polymult chunk size (giant steps per chunk) chosen by the costing */
 	uint64_t poly_size;	/* Size of F(X), G(X), H(X) polynomials */
 	gwarray	polyF;		/* Array of coefficients for poly F(X) */
 	gwarray	polyR;		/* Array of coefficients for poly 1/F(X), coefficients need to be negated */
@@ -1608,7 +1609,7 @@ void ecm_mini_cleanup (
 	free (ecmdata->Qx_binary), ecmdata->Qx_binary = NULL;
 	free (ecmdata->Qz_binary), ecmdata->Qz_binary = NULL;
 	free (ecmdata->gg_binary), ecmdata->gg_binary = NULL;
-	if (ecmdata->stage2_type != ECM_STAGE2_POLYMULT) free (ecmdata->nQx);
+	if (ecmdata->stage2_type == ECM_STAGE2_PAIRING) free (ecmdata->nQx);
 	ecmdata->nQx = NULL;
 	free (ecmdata->pairmap), ecmdata->pairmap = NULL;
 	free (ecmdata->factor), ecmdata->factor = NULL;
@@ -5517,18 +5518,17 @@ struct ecm_stage2_cost_data {
 	int	impl;		/* Many possible implementations.  2 vs. 4 FFT, N^2 or several 3-or-more-mult poolings. */
 	bool	saving_Ftree_to_disk; /* TRUE if the two Ftree rows are saved to disk rather than memory */
 	/* ECM specific data returned from cost function follows */
-	int	stage2_type;	/* Prime pairing vs. polymult */
+	int	stage2_type;	/* Prime pairing vs. polymult vs. EDS */
 	int	pool_type;	/* Modular inverse pooling implementation */
 	int	TWO_FFT_STAGE2;	/* 2 vs. 4 FFT implementation */
 	int	E;		/* In 2-FFT stage 2, number of D sections pooled for a single modular inverse */
 	int	Ftree_polys_in_mem; /* If there is excess memory available, we can save Ftree polys in memory rather than on disk or rebuilding. */
-	bool	eds;		/* TRUE if the polymult stage 2 plan is the EDS stage 2 rather than the product/remainder tree stage 2 */
 	int	eds_log2B;	/* EDS: log2 of the progression row width (terms per modular inverse) */
+	int	eds_L;		/* EDS: polymult chunk size (giant steps per chunk) */
 };
 
-double eds_stage2_cost (gwhandle *gwdata, uint64_t B1, uint64_t B2, uint64_t numvals, int threads, double modinv_cost, uint64_t *numvals_used, int *log2B);
+double eds_stage2_cost (struct ecm_stage2_cost_data *cost_data);
 bool eds_stage2_allowed (double bit_length, uint64_t B1, uint64_t B2);
-static thread_local bool eds_costing_tree_only = FALSE;	/* Set while ecm_stage2_cost costs the tree stage 2 for comparison with EDS */
 
 double ecm_stage2_cost (
 	void	*data)		/* ECM specific costing data */
@@ -5538,10 +5538,6 @@ double ecm_stage2_cost (
 	int	beste;		/* The best E value when using mQx pooling */
 	double	numgcdsections;
 	double	cost, cost_modinv;
-	struct ecm_stage2_cost_data tree_plan;	/* The tree stage 2 plan when EDS is also costed */
-	double	tree_efficiency = -1.0;
-
-	cost_data->eds = FALSE;
 
 /* Prime pairing and poly mult stage 2 requires completely different cost functions. */
 /* First estimate the stage 2 costs using prime pairing. */
@@ -5797,25 +5793,12 @@ double ecm_stage2_cost (
 	    cost += cost_modinv;
 	}
 
-/* Experimental EDS stage 2.  Where it is allowed, cost both the tree stage 2 and EDS and keep the more efficient plan. */
-/* EcmEDSStage2=1 lets the costing choose, EcmEDSStage2=2 uses EDS whenever it is allowed. */
+/* EDS stage 2 cost.  Not costed where the gates say it cannot win. */
 
-	else if (!eds_costing_tree_only && IniGetInt (INI_FILE, "EcmEDSStage2", 0) &&
-		 eds_stage2_allowed (cost_data->c.gwdata != NULL ? cost_data->c.gwdata->bit_length : 0.0, cost_data->c.B1, cost_data->c.B2)) {
-		if (IniGetInt (INI_FILE, "EcmEDSStage2", 0) != 2) {
-			tree_plan = *cost_data;
-			eds_costing_tree_only = TRUE;
-			tree_efficiency = ecm_stage2_cost (&tree_plan);
-			eds_costing_tree_only = FALSE;
-		}
-		cost = eds_stage2_cost (cost_data->c.gwdata, cost_data->c.B1, cost_data->c.B2, cost_data->c.numvals, cost_data->c.stage2_threads, cost_data->c.modinv_cost,
-					&cost_data->c.stage2_numvals, &cost_data->eds_log2B);
-		if (cost < 0.0) {
-			if (tree_efficiency < 0.0) return (-1.0);
-			*cost_data = tree_plan;
-			return (tree_efficiency);
-		}
-		cost_data->eds = TRUE;
+	else if (cost_data->stage2_type == ECM_STAGE2_EDS) {
+		if (!eds_stage2_allowed (cost_data->c.gwdata != NULL ? cost_data->c.gwdata->bit_length : 0.0, cost_data->c.B1, cost_data->c.B2)) return (-1.0);
+		cost = eds_stage2_cost (cost_data);
+		if (cost < 0.0) return (-1.0);
 		cost_data->c.est_init_transforms = 0.0;
 		cost_data->c.est_stage2_transforms = cost;
 		cost_data->c.est_init_polymult = cost_data->c.est_stage2_polymult = 0.0;
@@ -5977,13 +5960,6 @@ if (Ftree_polys_in_mem + more_Ftree_polys_in_mem > num_Ftree_polys - 1) more_Ftr
 /* Calculate and return the efficiency which is ECM curve "value" divided by total cost of running the curve */
 
 	cost_data->c.efficiency = kruppa_adjust (cost_data->c.B2_start + cost_data->c.numDsections * cost_data->c.D, cost_data->c.B1) / cost_data->c.total_cost;
-
-/* If the tree stage 2 was costed for comparison with EDS and is more efficient, return its plan */
-
-	if (cost_data->eds && tree_efficiency > cost_data->c.efficiency) {
-		*cost_data = tree_plan;
-		return (tree_efficiency);
-	}
 	return (cost_data->c.efficiency);
 }
 
@@ -5993,7 +5969,7 @@ if (Ftree_polys_in_mem + more_Ftree_polys_in_mem > num_Ftree_polys - 1) more_Ftr
 double ecm_stage2_impl_given_numvals (
 	ecmhandle *ecmdata,
 	uint64_t numvals,				/* Number of gwnum temporaries available */
-	int	forced_stage2_type,			/* 0 = cost pairing, 1 = cost poly, 99 = cost both */
+	int	forced_stage2_type,			/* 0 = cost pairing, 1 = cost poly, 2 = cost EDS, 98 = cost poly and EDS, 99 = cost all */
 	struct ecm_stage2_cost_data *return_cost_data)	/* Returned extra data from ECM costing function */
 {
 	double	efficiency, best_efficiency;	/* Best efficiency for each of the 16 possible stage 2 implementations */
@@ -6030,11 +6006,11 @@ double ecm_stage2_impl_given_numvals (
 	cost_data.c.stage1_threads = ecmdata->stage1_threads;
 	cost_data.c.stage2_threads = ecmdata->stage2_threads;
 	init_gcd_costs (ecmdata->gwdata.bit_length, &cost_data);
-	for (int stage2_type = 0; stage2_type <= 1; stage2_type++) {	// Prime pairing vs. polymult
+	for (int stage2_type = ECM_STAGE2_PAIRING; stage2_type <= ECM_STAGE2_EDS; stage2_type++) {	// Prime pairing vs. polymult vs. EDS
 
-/* Check which stage 2 types we are to cost - mainly used for QA/debugging */
+/* Check which stage 2 types we are to cost - mainly used for QA/debugging. */
 
-	    if (forced_stage2_type != 99 && forced_stage2_type != stage2_type) continue;
+	    if (forced_stage2_type != 99 && forced_stage2_type != stage2_type && !(forced_stage2_type == 98 && stage2_type != ECM_STAGE2_PAIRING)) continue;
 
 /* Loop through all possible implementations */
 
@@ -6042,7 +6018,7 @@ double ecm_stage2_impl_given_numvals (
 
 /* For polymult only cost out 3.57-MULT modinv */
 
-		if (stage2_type == 1) impl = 7;
+		if (stage2_type != ECM_STAGE2_PAIRING) impl = 7;
 
 /* Check for QA'ing a specific ECM implementation type */
 
@@ -6051,11 +6027,22 @@ double ecm_stage2_impl_given_numvals (
 /* Cost out an ECM stage 2 implementation.  2 vs. 4 FFT, N^2 vs. 3-MULT vs. 3.44-MULT vs. 3.57-MULT pooling.  All implementations must account for 9 gwnum */
 /* temporaries required by the main stage 2 loop (6 for computing mQx, gg, 2 for ell_add_xz_noscr temps).  Keep track of the best implementation. */
 
-		cost_data.stage2_type = (stage2_type == 0 ? ECM_STAGE2_PAIRING : ECM_STAGE2_POLYMULT);
+		cost_data.stage2_type = stage2_type;
 		cost_data.impl = impl;
-		cost_data.c.use_poly_D_data = (stage2_type == 1);
-		efficiency = best_stage2_impl (ecmdata->B, ecmdata->first_relocatable, ecmdata->last_relocatable, ecmdata->C_done, ecmdata->C,
-					       numvals - 9, &ecm_stage2_cost, &cost_data);
+		cost_data.c.use_poly_D_data = (stage2_type != ECM_STAGE2_PAIRING);
+		if (stage2_type != ECM_STAGE2_EDS)
+			efficiency = best_stage2_impl (ecmdata->B, ecmdata->first_relocatable, ecmdata->last_relocatable, ecmdata->C_done, ecmdata->C,
+						       numvals - 9, &ecm_stage2_cost, &cost_data);
+
+/* EDS chooses its own D (it does not use the D_data tables).  It starts at B1 or where a stage 2 save file left off. */
+
+		else {
+			cost_data.c.numvals = numvals - 9;
+			cost_data.c.B1 = ecmdata->B;
+			cost_data.c.B2 = ecmdata->C;
+			cost_data.c.B2_start = (ecmdata->C_done > ecmdata->B) ? ecmdata->C_done : ecmdata->B;
+			efficiency = (cost_data.c.numvals < 4 || cost_data.c.B2 <= cost_data.c.B2_start) ? -1.0 : ecm_stage2_cost (&cost_data);
+		}
 		if (efficiency > best_efficiency) {
 			best_efficiency = efficiency;
 			*return_cost_data = cost_data;
@@ -6076,7 +6063,7 @@ double ecm_stage2_impl_given_numvals (
 int ecm_choose_B2 (
 	ecmhandle *ecmdata,
 	uint64_t numvals,
-	int	forced_stage2_type,		/* 0 = cost pairing, 1 = cost poly, 99 = cost both */
+	int	forced_stage2_type,		/* 0 = cost pairing, 1 = cost poly, 2 = cost EDS, 98 = cost poly and EDS, 99 = cost all */
 	char	*optimal_B2_msg)		/* Message to be output if this optimal B2 selection is used */
 {
 	int	max_B2mult;
@@ -6087,9 +6074,9 @@ int ecm_choose_B2 (
 		double	efficiency;
 	} best[3];
 
-// Assume that if we have 200 numvals or more that polymult will be better than prime pairing
+// Assume that if we have 200 numvals or more that polymult or EDS will be better than prime pairing
 
-	if (forced_stage2_type == 99 && numvals >= 200) forced_stage2_type = 1;
+	if (forced_stage2_type == 99 && numvals >= 200) forced_stage2_type = 98;
 
 // Macro to evaluate a curve's efficiency (curve's Kruppa value / curve's cost)
 
@@ -6179,7 +6166,7 @@ int ecm_choose_B2 (
 double ecm_stage2_impl (
 	ecmhandle *ecmdata,
 	unsigned int memory,		/* Available memory is in MB */
-	int	forced_stage2_type,	/* 0 = cost pairing, 1 = cost poly, 99 = cost both */
+	int	forced_stage2_type,	/* 0 = cost pairing, 1 = cost poly, 2 = cost EDS, 98 = cost poly and EDS, 99 = cost all */
 	char	*msgbuf)		/* Messages to output if we end up using this implementation plan */
 {
 	uint64_t numvals;					/* Number of gwnums we can allocate */
@@ -6199,7 +6186,7 @@ double ecm_stage2_impl (
 		ecmdata->last_relocatable = 0;
 		if (ecmdata->optimal_B2 && !ecm_choose_B2 (ecmdata, numvals, forced_stage2_type, msgbuf + strlen (msgbuf))) return (0.0);
 	}
-	if (ecmdata->state >= ECM_STATE_STAGE2 && ecmdata->stage2_type == ECM_STAGE2_POLYMULT) {
+	if (ecmdata->state >= ECM_STATE_STAGE2 && ecmdata->stage2_type != ECM_STAGE2_PAIRING) {
 		ecmdata->first_relocatable = ecmdata->C_done > ecmdata->B ? ecmdata->C_done : ecmdata->B;
 		ecmdata->last_relocatable = 0;
 	}
@@ -6213,7 +6200,7 @@ double ecm_stage2_impl (
 	    ecmdata->stage2_type == ECM_STAGE2_PAIRING &&			// prime pairing and
 	    ecmdata->pairmap != NULL &&						// we have a pairmap and
 	    numvals >= ecmdata->stage2_numvals &&				// we have enough memory and
-	    forced_stage2_type != 1 &&						// not forcing polymult stage 2
+	    (forced_stage2_type == 0 || forced_stage2_type == 99) &&		// not forcing polymult or EDS stage 2
 	    (numvals < ecmdata->stage2_numvals * 2 ||				// less than twice as much memory now available or
 	     ecmdata->Dsection >= ecmdata->numDsections / 2))			// stage 2 more than half done
 		return (0);							// Use old plan
@@ -6241,7 +6228,7 @@ double ecm_stage2_impl (
 	if (ecmdata->state >= ECM_STATE_STAGE2 &&				// Continuing a stage 2 save file and
 	    ecmdata->stage2_type == ECM_STAGE2_PAIRING &&			// prime pairing and
 	    ecmdata->pairmap != NULL &&						// we have a pairmap and
-	    forced_stage2_type != 1 &&						// not forcing polymult stage 2
+	    (forced_stage2_type == 0 || forced_stage2_type == 99) &&		// not forcing polymult or EDS stage 2
 	    numvals >= ecmdata->stage2_numvals &&				// We have enough memory and
 	    (cost_data.c.total_cost == 0.0 ||					// there is no new plan
 	     cost_data.c.stage2_numvals < ecmdata->stage2_numvals * 2))		// new plan does not use significantly more memory
@@ -6276,12 +6263,14 @@ double ecm_stage2_impl (
 		memcpy (ecmdata->relp_sets, cost_data.c.relp_sets, sizeof (ecmdata->relp_sets));
 		ecmdata->max_pairmap_Dsections = cost_data.c.max_pairmap_Dsections;
 		if (ecmdata->state < ECM_STATE_STAGE2 || ecmdata->last_relocatable > ecmdata->B2_start) ecmdata->last_relocatable = ecmdata->B2_start;
-	} else {
+	} else if (ecmdata->stage2_type == ECM_STAGE2_POLYMULT) {
 		ecmdata->poly_size = cost_data.c.numrels;
 		ecmdata->Ftree_polys_in_mem = cost_data.Ftree_polys_in_mem;
+	} else {						// EDS: numrels = K = phi(D), the number of sources
+		ecmdata->poly_size = cost_data.c.numrels;
+		ecmdata->eds_L = cost_data.eds_L;
+		ecmdata->eds_log2B = cost_data.eds_log2B;
 	}
-	ecmdata->stage2_eds = (ecmdata->stage2_type == ECM_STAGE2_POLYMULT && cost_data.eds);
-	ecmdata->eds_log2B = cost_data.eds_log2B;
 
 /* Output data regarding our cost estimates so user can make adjustments when our estimates are wildly off the mark */
 
@@ -6377,8 +6366,8 @@ void ecm_save (
 
 	// Save everything necessary to restart stage 2 without calling ecm_stage2_impl again
 	else if (ecmdata->state == ECM_STATE_STAGE2) {
-		if (! write_int32 (fd, ecmdata->stage2_type, &sum)) goto writeerr;
-		if (ecmdata->stage2_type != ECM_STAGE2_POLYMULT) {	// Prime pairing stage 2
+		if (! write_int32 (fd, ecmdata->stage2_type == ECM_STAGE2_EDS ? ECM_STAGE2_POLYMULT : ecmdata->stage2_type, &sum)) goto writeerr;
+		if (ecmdata->stage2_type == ECM_STAGE2_PAIRING) {	// Prime pairing stage 2
 			uint64_t remaining_pairmap_size;
 			if (! write_uint64 (fd, ecmdata->stage2_numvals, &sum)) goto writeerr;
 			if (! write_uint32 (fd, ecmdata->totrels, &sum)) goto writeerr;
@@ -6876,29 +6865,9 @@ void ecm_helper (
 }
 
 
-/* Process CPU time in seconds (all threads).  Used only for stage 2 benchmarking output. */
-#ifdef _WIN32
-#include <windows.h>
-static double process_cpu_seconds (void)
-{
-	FILETIME c, e, k, u;
-	if (!GetProcessTimes (GetCurrentProcess (), &c, &e, &k, &u)) return (0.0);
-	return ((double) ((((uint64_t) u.dwHighDateTime) << 32) + u.dwLowDateTime + (((uint64_t) k.dwHighDateTime) << 32) + k.dwLowDateTime) / 1.0e7);
-}
-#else
-#include <sys/resource.h>
-static double process_cpu_seconds (void)
-{
-	struct rusage r;
-	getrusage (RUSAGE_SELF, &r);
-	return (r.ru_utime.tv_sec + r.ru_stime.tv_sec + (r.ru_utime.tv_usec + r.ru_stime.tv_usec) / 1.0e6);
-}
-#endif
-static double stage2_cpu_start = 0.0;
 
 /*---------------------------------------------------------------------
-|	Experimental ECM stage 2 using elliptic divisibility sequences (EDS).
-|	Opt-in with the undocumented prime.txt option EcmEDSStage2=1.
+|	ECM stage 2 using elliptic divisibility sequences (EDS).
 |	Method described at https://www.mersenneforum.org/node/1132870#post1132870
 |	("A stage 2 for ECM without product trees").  Implemented here from the math only.
 |
@@ -6921,8 +6890,8 @@ static double stage2_cpu_start = 0.0;
 // Where EDS cannot win, it is not costed at all (which also keeps stage 2 planning fast).  From 16-thread runs on a Zen 5 laptop with
 // 32 GB at B1=1M: EDS only beat the tree stage 2 at B2 of several thousand times B1, and per curve-hour it was about +8% at 108K bits
 // (B1=3M), break-even at 250K and 500K bits, and -18% at 1M bits, where modular inverses take over half of its setup.
-#define EDS_MIN_B2_MULT	1000.0		/* Do not cost EDS when B2 < EDS_MIN_B2_MULT * B1 (prime.txt EdsMinB2Mult) */
-#define EDS_MAX_BITS	600000.0	/* Do not cost EDS for numbers larger than this many bits (prime.txt EdsMaxBits) */
+#define EDS_MIN_B2_MULT	1000.0		/* Do not cost EDS when B2 < EDS_MIN_B2_MULT * B1 */
+#define EDS_MAX_BITS	600000.0	/* Do not cost EDS for numbers larger than this many bits */
 
 typedef struct {
 	ecmhandle *ecmdata;
@@ -6942,8 +6911,8 @@ typedef struct {
 	int64_t	M, D_main, m0, zmax;	/* Main loop giant steps are M + m*D for m >= m0 */
 	uint64_t C_start;	/* Primes below this were done before this run (B1, or C_done from a save file) */
 	gwarray	main_acc;	/* Main loop per-thread accumulators (folded into gg when a save file is written) */
-	time_t	last_output, last_title;
-	bool	pre_fft;	/* Pre-FFT the sources of a shift */
+	uint64_t last_output, last_title;	/* Transform counts at the last progress message and title */
+	double	output_adjustment, title_adjustment;
 	gwnum	seginv[64], segtmp[64], segtot[64];	/* Batch inversion segment temporaries */
 	gwnum	scanoff[64];	/* Prefix product segment offsets */
 	int64_t	cur_gwnums, peak_gwnums;	/* Memory stats */
@@ -7494,7 +7463,7 @@ static int eds_shift (
 
 	// The middle product only needs a cyclic convolution of length n + Lchunk - 1: wrapped terms land in the n-1 discarded outputs.
 	// Every chunk is full length (the last one computes a few unneeded targets), so the sources can be pre-FFTed once for all shifts.
-	if (ctx->pre_fft && G * ((L_total + Lchunk - 1) / Lchunk) >= 3) {
+	if (G * ((L_total + Lchunk - 1) / Lchunk) >= 3) {
 		srcp = polymult_preprocess (&ecmdata->polydata, src, n, n + Lchunk - 1, n + Lchunk - 1, POLYMULT_CIRCULAR | POLYMULT_MULMID | POLYMULT_PRE_FFT);
 		if (srcp == NULL) goto oom;
 	} else
@@ -7614,35 +7583,28 @@ static int eds_main_progress (eds_ctx *ctx, int64_t done, int64_t total)
 	int	thread_num = ecmdata->thread_num;
 	int	stop_reason;
 	bool	saving;
-	time_t	now = time (NULL);
 	uint64_t C_done = (uint64_t) (ctx->M + (ctx->m0 + done) * ctx->D_main - ctx->zmax - 1);
 	if (C_done < ctx->C_start) C_done = ctx->C_start;
 	if (C_done > ecmdata->C) C_done = ecmdata->C;
 	ecmdata->C_done = C_done;
 	ecmdata->w->pct_complete = (ecmdata->C > ecmdata->B) ? (double) (C_done - ecmdata->B) / (double) (ecmdata->C - ecmdata->B) : 1.0;
 
-	if (ctx->last_title == 0 || now - ctx->last_title >= 2) {
+	if (ITER_OUTPUT != 999999999 && gw_get_fft_count (gwdata) >= ctx->last_title + 2 * ITER_OUTPUT * ctx->title_adjustment) {
 		char	buf[200];
-		sprintf (buf, "%.*f%% of %s ECM stage 2 (EDS)", (int) PRECISION, trunc_percent (ecmdata->w->pct_complete), ecmdata->N_short_string_rep);
+		sprintf (buf, "%.*f%% of %s ECM curve %" PRIu32 " stage 2 (EDS)", (int) PRECISION, trunc_percent (ecmdata->w->pct_complete), ecmdata->N_short_string_rep, ecmdata->curve);
 		title (thread_num, buf);
-		ctx->last_title = now;
+		ctx->last_title = gw_get_fft_count (gwdata);
 	}
-	if (ctx->last_output == 0) ctx->last_output = now;
-	else if (now - ctx->last_output >= IniGetInt (INI_FILE, "EdsOutputSeconds", 60)) {
+	if (ITER_OUTPUT != 999999999 && gw_get_fft_count (gwdata) >= ctx->last_output + 2 * ITER_OUTPUT * ctx->output_adjustment) {
 		char	buf[200];
 		sprintf (buf, "%s curve %" PRIu32 " stage 2 at B2=%" PRIu64 " [%.*f%%].\n",
 			 ecmdata->N_short_string_rep, ecmdata->curve, C_done, (int) PRECISION, trunc_percent (ecmdata->w->pct_complete));
 		OutputStr (thread_num, buf);
-		ctx->last_output = now;
+		ctx->last_output = gw_get_fft_count (gwdata);
 	}
 
 	saving = testSaveFilesFlag (thread_num) && IniGetInt (INI_FILE, "EcmSaveDuringStage2", 1);
 	stop_reason = stopCheck (thread_num);
-	// Test hook: write a save file and stop once this fraction of stage 2 is done (cleared so the resumed run continues)
-	if (!stop_reason && IniGetFloat (INI_FILE, "EdsTestStopAt", 0.0) > 0.0 && ecmdata->w->pct_complete >= IniGetFloat (INI_FILE, "EdsTestStopAt", 0.0)) {
-		IniWriteString (INI_FILE, "EdsTestStopAt", NULL);
-		stop_reason = STOP_ESCAPE;
-	}
 	if (stop_reason || saving) {
 		// Fold the per-thread accumulators into gg so that gg covers every completed giant step
 		if (ctx->main_acc != NULL) {
@@ -7659,22 +7621,28 @@ static int eds_main_progress (eds_ctx *ctx, int64_t done, int64_t total)
 /* The EDS stage 2 is only costed where it might win.  Benchmarks on a Zen 5 laptop (see the commit message) set the defaults. */
 bool eds_stage2_allowed (double bit_length, uint64_t B1, uint64_t B2)
 {
-	if ((double) B2 < IniGetFloat (INI_FILE, "EdsMinB2Mult", EDS_MIN_B2_MULT) * (double) B1) return (FALSE);
-	if (bit_length > IniGetFloat (INI_FILE, "EdsMaxBits", EDS_MAX_BITS)) return (FALSE);
+	if ((double) B2 < EDS_MIN_B2_MULT * (double) B1) return (FALSE);
+	if (bit_length > EDS_MAX_BITS) return (FALSE);
 	return (TRUE);
 }
 
 /* Choose D = 2M with M a product of distinct odd primes and K = phi(D) <= Kmax, minimizing the estimated work counted in progression */
 /* terms: init makes K terms for the d_j and (q-1)(n_i+1 + 1.5 n_i) terms per level plus four ladders per progression (a ladder costs */
 /* about 100 terms); the main loop makes G + 1.5K terms for G giant steps.  Primes are returned largest first. */
-static int eds_choose_D (int64_t Kmax, uint64_t B1, uint64_t B2, int *qs)
+/* Only integers coprime to D are covered, so D's primes must be at most B1 and must not include required_missing (an interrupted tree */
+/* stage 2 covered the primes below its B2_start as multiples of this prime). */
+static const int eds_primes[] = {3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41};
+static int eds_choose_D (int64_t Kmax, uint64_t B1, uint64_t C_start, uint64_t B2, int required_missing, int *qs)
 {
-	static const int primes[] = {3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41};
-	const int np = sizeof (primes) / sizeof (primes[0]);
+	const int *primes = eds_primes;
+	const int np = sizeof (eds_primes) / sizeof (eds_primes[0]);
 	double	best = 0.0;
-	int	bestmask = 1, count = 0;
-	double	ladder_cost = IniGetFloat (INI_FILE, "EdsLadderCost", 100.0);
+	int	bestmask = 0, count = 0;
+	int	allowed = 0;
+	for (int i = 0; i < np; i++) if ((uint64_t) primes[i] <= B1 && primes[i] != required_missing) allowed |= 1 << i;
+	const double ladder_cost = 100.0;		// A ladder costs about 100 progression terms
 	for (int mask = 1; mask < (1 << np); mask++) {
+		if (mask & ~allowed) continue;
 		double K = 1.0, D = 2.0, init = 0.0, n = 0.0;
 		for (int i = np - 1; i >= 0; i--) if (mask & (1 << i)) {
 			double nn = (n == 0.0) ? primes[i] - 1 : n * (primes[i] - 1);
@@ -7684,7 +7652,7 @@ static int eds_choose_D (int64_t Kmax, uint64_t B1, uint64_t B2, int *qs)
 		}
 		if (K > (double) Kmax) continue;
 		init += K;
-		double cost = init + (double) (B2 - B1) / D + 1.5 * K;
+		double cost = init + (double) (B2 - C_start) / D + 1.5 * K;
 		if (best == 0.0 || cost < best) best = cost, bestmask = mask;
 	}
 	for (int i = np - 1; i >= 0; i--) if (bestmask & (1 << i)) qs[count++] = primes[i];
@@ -7695,21 +7663,23 @@ static int eds_choose_D (int64_t Kmax, uint64_t B1, uint64_t B2, int *qs)
 /* A progression term costs about 17 transforms (22 in init levels where P_k is kept), a ladder about 3600, one modular inverse */
 /* per row of B terms (the progressions of a level run in lockstep and share rows), about 8*log2(B) inverses to start the generators */
 /* of each level, and each polymult chunk about (K+L) coefficients at polymult cost. */
-/* Choose D (returned as its primes), K = phi(D) and the chunk size L.  Used by both the cost function and ecm_eds_stage2 so they agree. */
+/* Choose D (returned as its primes), K = phi(D) and the chunk size L.  The cost function stores the plan for ecm_eds_stage2. */
 /* K is limited by memory (numvals / 6) and by what the FFT length can safely sum in a polymult of K by K+L-1 terms. */
-static int eds_plan (gwhandle *gwdata, int64_t numvals, uint64_t B1, uint64_t B2, int *qs, int64_t *Kout, int64_t *Dout, int64_t *Lout)
+static int eds_plan (gwhandle *gwdata, int64_t numvals, uint64_t B1, uint64_t C_start, uint64_t B2, int required_missing, int *qs, int64_t *Kout, int64_t *Dout, int64_t *Lout)
 {
 	int	nq;
 	int64_t	K, D, L;
-	int64_t	Kmax = IniGetInt64 (INI_FILE, "EdsMaxK", numvals / 6);
+	int64_t	Kmax = numvals / 6;
 	if (Kmax < 8) Kmax = 8;
 	for ( ; ; ) {
-		nq = eds_choose_D (Kmax, B1, B2, qs);
+		nq = eds_choose_D (Kmax, B1, C_start, B2, required_missing, qs);
+		if (nq == 0) break;
 		K = 1, D = 2;
 		for (int i = 0; i < nq; i++) K *= qs[i] - 1, D *= qs[i];
-		L = IniGetInt64 (INI_FILE, "EdsChunk", K / 2);
+		// The chunk is about K/2, rounded up to fill the polymult FFT size
+		L = K / 2;
 		if (L < 1) L = 1;
-		if (IniGetInt (INI_FILE, "EdsRoundChunk", 1)) L = (int64_t) polymult_fft_size (K + L - 1) - K + 1;
+		L = (int64_t) polymult_fft_size (K + L - 1) - K + 1;
 		if (gwdata == NULL || gw_passes_safety_margin (gwdata, polymult_safety_margin (K, K + L - 1)) || Kmax <= 8) break;
 		Kmax = K - 1;
 	}
@@ -7717,14 +7687,21 @@ static int eds_plan (gwhandle *gwdata, int64_t numvals, uint64_t B1, uint64_t B2
 	return (nq);
 }
 
-double eds_stage2_cost (gwhandle *gwdata, uint64_t B1, uint64_t B2, uint64_t numvals, int threads, double modinv_cost, uint64_t *numvals_used, int *log2B)
+/* Inputs are c.B1, c.B2, c.B2_start (B1 or where a save file left off), c.numvals and c.required_missing.  Returns the plan in c.D, */
+/* c.numrels (K), c.numDsections, c.stage2_numvals, eds_L and eds_log2B. */
+double eds_stage2_cost (struct ecm_stage2_cost_data *cost_data)
 {
+	struct common_cost_data *c = &cost_data->c;
+	gwhandle *gwdata = c->gwdata;
+	uint64_t numvals = c->numvals, B2 = c->B2, C_start = c->B2_start;
+	double	modinv_cost = c->modinv_cost;
+	int	threads = c->stage2_threads;
 	int	qs[16], nq;
 	int64_t	iK, iD, iL;
 	if ((int64_t) numvals / 6 < 8) return (-1.0);
-	nq = eds_plan (gwdata, (int64_t) numvals, B1, B2, qs, &iK, &iD, &iL);
+	nq = eds_plan (gwdata, (int64_t) numvals, c->B1, C_start, B2, c->required_missing, qs, &iK, &iD, &iL);
 	// A K this small means the FFT length cannot safely do EDS polymults: let a larger FFT length (or another stage 2) win
-	if (iK < 48) return (-1.0);
+	if (nq == 0 || iK < 48) return (-1.0);
 	double	K = (double) iK, D = (double) iD, L = (double) iL, zmax = 0.0, init_terms = 0.0, n = 0.0, progressions = 1.0, init_poly = 0.0;
 	for (int i = 0; i < nq; i++) zmax += (D / qs[i]) * (qs[i] - 2);
 	for (int i = 0; i < nq; i++) {
@@ -7735,28 +7712,30 @@ double eds_stage2_cost (gwhandle *gwdata, uint64_t B1, uint64_t B2, uint64_t num
 		n = nn;
 	}
 	init_terms += K;
-	double	G = ((double) B2 - (double) B1 + 2.0 * zmax) / D + 3.0;
+	double	G = ((double) B2 - (double) C_start + 2.0 * zmax) / D + 3.0;
 	double	chunks = ceil (G / L);
 	double	main_terms = chunks * L + 1.5 * K;
 	// One modular inverse per row of B terms.  Aim for an inverse costing under 5% of a row (about 17 transforms a term, the row spread
 	// over all threads while the inverse runs on one), within a ninth of the memory.  The plan passes B on to ecm_eds_stage2.
-	double	B = (double) IniGetInt64 (INI_FILE, "EdsBatch", (int64_t) (modinv_cost * 1.2 * threads));
+	double	B = modinv_cost * 1.2 * threads;
 	if (B > (double) numvals / 72.0) B = (double) numvals / 72.0;
 	if (B < 1.0) B = 1.0;
 	B = pow (2.0, floor (log2 (B)));
 	if (B > 65536.0) B = 65536.0;
-	if (log2B != NULL) *log2B = (int) log2 (B);
+	cost_data->eds_log2B = (int) log2 (B);
 	double	pc = 2.145 + 0.58 * log2 ((K + L) / 105.0);
 	if (pc < 1.0) pc = 1.0;
 	double	cost = main_terms * 17.0 + init_terms * 22.0 + (progressions * 4.0 + 3.0 * log2 (B)) * 3600.0 +
 		       (main_terms + init_terms) / B * modinv_cost + (nq + 2) * 8.0 * log2 (B) * modinv_cost +
 		       chunks * (K + L) * pc + init_poly;
-	// Report the memory this plan needs.  ecm_eds_stage2 derives K from it (numvals / 6), and K is still the best choice within that
-	// smaller limit.  Reporting all of memory as used would also stop prime95 from trying larger FFT lengths.
-	if (numvals_used != NULL) {
-		*numvals_used = (uint64_t) (6.0 * K + 9.0 * B + 100.0);
-		if (*numvals_used > numvals) *numvals_used = numvals;
-	}
+	// Return the plan.  Report the memory it needs rather than all of memory, which would stop prime95 from trying larger FFT lengths.
+	// B2 is rounded up to a whole number of D sections, as in the tree stage 2.
+	c->D = (int) iD;
+	c->numrels = (int) iK;
+	c->numDsections = (B2 - C_start + iD - 1) / iD;
+	cost_data->eds_L = (int) iL;
+	c->stage2_numvals = (uint64_t) (6.0 * K + 9.0 * B + 100.0);
+	if (c->stage2_numvals > numvals) c->stage2_numvals = numvals;
 	return (cost);
 }
 
@@ -7776,9 +7755,7 @@ int ecm_eds_stage2 (
 	int	log2B;
 	gwarray	invA = NULL, vals = NULL, src = NULL;
 	char	buf[400];
-	double	itimer[2];
-	uint64_t init_ladders = 0, init_modinvs = 0;
-	double	init_ladder_time = 0.0, init_modinv_time = 0.0, init_poly_time = 0.0;
+	double	itimer[1];
 
 	memset (&ctx, 0, sizeof (ctx));
 	ctx.ecmdata = ecmdata;
@@ -7787,26 +7764,26 @@ int ecm_eds_stage2 (
 	*roundoff_error = FALSE;
 	start_timer_from_zero (itimer, 0);
 
-/* Pick D.  Memory: init peaks near 4.25K + 3L gwnums, the main loop near 3K + 2L, plus the generator's 9B. */
+/* Use the plan chosen by the costing.  Memory: init peaks near 4.25K + 3L gwnums, the main loop near 3K + 2L, plus the generator's 9B. */
+/* Stage 2 starts at B1, or where a stage 2 save file left off, and ends at a whole number of D sections. */
 
-	nq = eds_plan (gwdata, (int64_t) ecmdata->stage2_numvals, ecmdata->B, ecmdata->C, qs, &K, &D, &L);
+	D = ecmdata->D;
+	K = (int64_t) ecmdata->poly_size;
+	L = ecmdata->eds_L;
+	log2B = ecmdata->eds_log2B;
+	nq = 0;
+	for (int i = sizeof (eds_primes) / sizeof (eds_primes[0]) - 1; i >= 0; i--) if ((D / 2) % eds_primes[i] == 0) qs[nq++] = eds_primes[i];
 	M = D / 2;
 	ctx.D = D;
-	log2B = ecmdata->eds_log2B;		// Row width chosen by the costing, which also budgeted its memory
 	zmax = 0;
 	for (int i = 0; i < nq; i++) zmax += (D / qs[i]) * (qs[i] - 2);
-	// Start at B1, or where a stage 2 save file left off
-	ctx.C_start = (ecmdata->state >= ECM_STATE_STAGE2 && ecmdata->C_done > ecmdata->B) ? ecmdata->C_done : ecmdata->B;
+	ctx.C_start = ecmdata->B2_start;
+	ecmdata->C = ecmdata->B2_start + ecmdata->numDsections * ecmdata->D;
 	m0 = ((int64_t) ctx.C_start - zmax - M) / D - 1;
 	if (m0 < 0) m0 = 0;
 	m1 = ((int64_t) ecmdata->C + zmax - M) / D + 2;
 	ctx.M = M; ctx.D_main = D; ctx.m0 = m0; ctx.zmax = zmax;
 	gwset_polymult_safety_margin (gwdata, polymult_safety_margin (K, K + L - 1));
-
-	sprintf (buf, "EDS stage 2: D=%" PRId64 " (", D);
-	for (int i = 0; i < nq; i++) sprintf (buf + strlen (buf), "%s%d", i ? "," : "", qs[i]);
-	sprintf (buf + strlen (buf), "), K=%" PRId64 ", chunk=%" PRId64 ", batch=%d, giant steps=%" PRId64 "\n", K, L, 1 << log2B, m1 - m0);
-	OutputStr (ecmdata->thread_num, buf);
 
 /* Allocate fixed temporaries and convert the curve */
 
@@ -7814,7 +7791,6 @@ int ecm_eds_stage2 (
 	for (int i = 0; i < 34; i++) if ((ctx.lad[i] = gwalloc (gwdata)) == NULL) goto oom;
 	if ((ctx.inv2y = gwalloc (gwdata)) == NULL || (ctx.zero = gwalloc (gwdata)) == NULL || (ctx.scratch = gwalloc (gwdata)) == NULL) goto oom;
 	ctx.nthreads = ecmdata->polydata.num_threads;
-	ctx.pre_fft = (bool) IniGetInt (INI_FILE, "EdsPreFFT", 1);
 	if (ctx.nthreads < 1) ctx.nthreads = 1;
 	if (ctx.nthreads > 64) ctx.nthreads = 64;
 	for (int i = 0; i < ctx.nthreads; i++)
@@ -7920,18 +7896,15 @@ int ecm_eds_stage2 (
 	eds_free (&ctx, vals, K); vals = NULL;
 	eds_free (&ctx, invA, K); invA = NULL;
 	end_timer (itimer, 0);
-	init_ladders = ctx.ladders; init_modinvs = ctx.modinvs; init_ladder_time = timer_value (ctx.tm, 1); init_modinv_time = timer_value (ctx.tm, 2);
-	init_poly_time = timer_value (ctx.tm, 0);
-	sprintf (buf, "EDS init complete. %" PRIu64 " transforms, %" PRIu64 " ladders, %" PRIu64 " modinvs, polymult %.3f sec, peak %" PRId64 " gwnums. Time: %.3f sec.\n",
-		 gw_get_fft_count (gwdata), ctx.ladders, ctx.modinvs, timer_value (ctx.tm, 0), ctx.peak_gwnums, timer_value (itimer, 0));
+	sprintf (buf, "Stage 2 init complete. %" PRIu64 " transforms, %" PRIu64 " modular inverses. Time: ", gw_get_fft_count (gwdata), ctx.modinvs);
+	print_timer (itimer, 0, buf, TIMER_NL);
 	OutputStr (ecmdata->thread_num, buf);
+	gw_clear_fft_count (gwdata);
 
 /* The main loop: Theta_Z at every giant step M + mD, multiplied into gg */
 
 	{
-		uint64_t fft0 = gw_get_fft_count (gwdata), ladders0 = ctx.ladders, modinvs0 = ctx.modinvs, mults0 = ctx.mults;
-		double	poly0 = timer_value (ctx.tm, 0);
-		start_timer_from_zero (itimer, 1);
+		uint64_t modinvs0 = ctx.modinvs;
 		if (eds_error (&ctx)) goto done;
 		ecmdata->gg = gwalloc (gwdata);
 		if (ecmdata->gg == NULL) goto oom;
@@ -7943,29 +7916,14 @@ int ecm_eds_stage2 (
 			dbltogw (gwdata, 1.0, ecmdata->gg);
 		// From here on save files are stage 2 save files (the tree stage 2's format: C_done and the accumulator)
 		ecmdata->state = ECM_STATE_STAGE2;
-		ecmdata->required_missing = 0;
-		ecmdata->C_done = ctx.C_start;
+		ecmdata->C_done = ctx.C_start;		// required_missing is kept: EDS's D avoids it, and later resumes must too
 		int64_t	x0main = M + m0 * D;
+		calc_interval_adjustments (gwdata, &ctx.output_adjustment, &ctx.title_adjustment);
+		ctx.last_output = ctx.last_title = gw_get_fft_count (gwdata);
 		stop_reason = eds_shift (&ctx, src, K, 1, &x0main, m1 - m0, L, log2B, NULL, FALSE, ecmdata->gg, eds_main_progress);
 		if (stop_reason || ecmdata->factor != NULL || ctx.roundoff_error) goto done;
 		ecmdata->C_done = ecmdata->C;
-		end_timer (itimer, 1);
-		sprintf (buf, "EDS main loop: %" PRId64 " giant steps, %.2f transforms/giant step, %.2f mults/giant step, %" PRIu64 " modinvs, %" PRIu64 " ladders, "
-			 "polymult %.3f sec, peak %" PRId64 " gwnums (%.1f MB). Time: %.3f sec.\n",
-			 m1 - m0, (double) (gw_get_fft_count (gwdata) - fft0) / (double) (m1 - m0), (double) (ctx.mults - mults0) / (double) (m1 - m0),
-			 ctx.modinvs - modinvs0, ctx.ladders - ladders0, timer_value (ctx.tm, 0) - poly0, ctx.peak_gwnums,
-			 (double) ctx.peak_gwnums * (double) array_gwnum_size (gwdata) / 1048576.0, timer_value (itimer, 1));
-		OutputStr (ecmdata->thread_num, buf);
-		if (IniGetInt (INI_FILE, "EcmStage2TimingResults", 0)) {
-			sprintf (buf, "EDSTIMING N=%s curve=%" PRIu32 " B1=%" PRIu64 " B2=%" PRIu64 " D=%" PRId64 " K=%" PRId64 " L=%" PRId64 " G=%" PRId64
-				 " init=%.3f (ladders=%" PRIu64 " %.3f, modinvs=%" PRIu64 " %.3f, poly %.3f) main=%.3f (modinvs=%" PRIu64 " %.3f, poly %.3f) B=%d tpg=%.2f peakMB=%.1f fftlen=%lu threads=%d\n",
-				 ecmdata->N_short_string_rep, ecmdata->curve, ecmdata->B, ecmdata->C, D, K, L, m1 - m0,
-				 timer_value (itimer, 0), init_ladders, init_ladder_time, init_modinvs, init_modinv_time, init_poly_time,
-				 timer_value (itimer, 1), ctx.modinvs - init_modinvs, timer_value (ctx.tm, 2) - init_modinv_time, timer_value (ctx.tm, 0) - init_poly_time, 1 << log2B,
-				 (double) (gw_get_fft_count (gwdata) - fft0) / (double) (m1 - m0),
-				 (double) ctx.peak_gwnums * (double) array_gwnum_size (gwdata) / 1048576.0, gwfftlen (gwdata), ecmdata->stage2_threads);
-			writeResults (buf);
-		}
+		ecmdata->modinv_count = (unsigned long) (ctx.modinvs - modinvs0);
 	}
 
 done:	eds_free (&ctx, src, K);
@@ -8623,9 +8581,7 @@ restart1:
 		// If our guess is wrong, that's no big deal -- sieve code is smart enough to handle it.
 		stop_reason = start_sieve_with_limit (thread_num, ecmdata.stage1_prime + 1, 16 * SQRT_B, &ecmdata.sieve_info);
 		if (stop_reason) goto exit;
-		if (IniGetInt (INI_FILE, "EcmSkipStage1", 0)) ecmdata.stage1_prime = ecmdata.B + 1;
-		else ecmdata.stage1_prime = sieve (ecmdata.sieve_info);
-		for ( ; ecmdata.stage1_prime <= ecmdata.B; ecmdata.stage1_prime = next_prime) {
+		for (ecmdata.stage1_prime = sieve (ecmdata.sieve_info); ecmdata.stage1_prime <= ecmdata.B; ecmdata.stage1_prime = next_prime) {
 			int	count;
 
 			next_prime = sieve (ecmdata.sieve_info);
@@ -9018,7 +8974,7 @@ replan:	unsigned long best_fftlen;
 	double	best_efficiency, best_poly_efficiency;
 	char	msgbuf[2000];
 
-	forced_stage2_type = IniGetInt (INI_FILE, "ForceECMStage2Type", 99);		// 0 = pairing, 1 = poly, 99 = not forced (either)
+	forced_stage2_type = IniGetInt (INI_FILE, "ForceECMStage2Type", 99);		// 0 = pairing, 1 = poly, 2 = EDS, 99 = not forced (any)
 	memory = 0;
 	best_fftlen = 0;
 	best_fails = 0;
@@ -9088,7 +9044,7 @@ replan:	unsigned long best_fftlen;
 /* Choose the best plan implementation given the current FFT length and available memory.  We can skip costing prime pairing for larger FFT lengths. */
 /* The returned efficiency is in terms of stage 1 FFT length. */
 
-			efficiency = ecm_stage2_impl (&ecmdata, memory, found_best ? best_stage2_type : best_fftlen ? 1 : forced_stage2_type, msgbuf + strlen (msgbuf));
+			efficiency = ecm_stage2_impl (&ecmdata, memory, found_best ? best_stage2_type : best_fftlen && forced_stage2_type == 99 ? 98 : forced_stage2_type, msgbuf + strlen (msgbuf));
 			// If using pairmap from a save file, don't cost any other options
 			if (ecmdata.pairmap != NULL) break;
 
@@ -9112,7 +9068,7 @@ OutputStr (thread_num, buf); }
 				best_efficiency = efficiency;
 
 				// Remember the most efficient poly found thusfar
-				if (ecmdata.stage2_type == ECM_STAGE2_POLYMULT && efficiency > best_poly_efficiency) {
+				if (ecmdata.stage2_type != ECM_STAGE2_PAIRING && efficiency > best_poly_efficiency) {
 					best_poly_efficiency = efficiency;
 					best_fails = 0;
 				}
@@ -9204,18 +9160,6 @@ OutputStr (thread_num, buf); }
 
 	OutputStr (thread_num, msgbuf);
 
-// Debug option for comparing stage 2 cost models: report the chosen plan in results.txt
-
-	if (IniGetInt (INI_FILE, "EcmPlanOnly", 0)) {
-		char	planbuf[4400];
-		for (char *p = msgbuf; *p; p++) if (*p == '\n') *p = ' ';
-		sprintf (planbuf, "PLAN type=%s N=%s B1=%" PRIu64 " B2=%" PRIu64 " worth=%.4f efficiency=%.1f stage2/stage1=%.4f fftlen=%lu numvals=%" PRIu64 " D=%" PRIu32 " poly=%" PRIu64 " threads=%d :: %s\n",
-			 ecmdata.stage2_eds && ecmdata.stage2_type == ECM_STAGE2_POLYMULT ? "eds" : ecmdata.stage2_type == ECM_STAGE2_POLYMULT ? "poly" : "pair",
-			 ecmdata.N_short_string_rep, ecmdata.B, ecmdata.C, kruppa_adjust (ecmdata.C, ecmdata.B), best_efficiency, ecmdata.est_stage2_stage1_ratio,
-			 gwfftlen (&ecmdata.gwdata), ecmdata.stage2_numvals, ecmdata.D, ecmdata.poly_size, ecmdata.stage2_threads, msgbuf);
-		writeResults (planbuf);
-	}
-
 // Restore the xz.x, xz.z, and Ad4 values.  Don't delete the Qx and Qz binaries - we'll use them to create save files.
 
 	if (!alloc_xz (&ecmdata, &ecmdata.xz)) goto lowmem;
@@ -9253,9 +9197,12 @@ OutputStr (thread_num, buf); }
 		goto replan;
 	}
 
-/* If doing an FFT/polymult stage 2, go do that.  Otherwise, use old-fashioned prime pairing stage 2 */
+/* Branch based on the selected stage 2 type.  Only prime pairing needs the prime sieve. */
 
+	if (ecmdata.stage2_type == ECM_STAGE2_PAIRING) goto ecm_pairing;
+	end_sieve (ecmdata.sieve_info), ecmdata.sieve_info = NULL;
 	if (ecmdata.stage2_type == ECM_STAGE2_POLYMULT) goto ecm_polymult;
+	if (ecmdata.stage2_type == ECM_STAGE2_EDS) goto ecm_eds;
 
 /*---------------------------------------------------------------------
 |	Traditional prime pairing stage 2
@@ -9263,6 +9210,7 @@ OutputStr (thread_num, buf); }
 
 /* We won't be using polymult in prime pairing stage 2 */
 
+ecm_pairing:
 	polymult_done (&ecmdata.polydata);
 
 /* Output a useful message regarding memory usage */
@@ -10026,27 +9974,6 @@ OutputStr (thread_num, buf); }
 
 ecm_polymult:
 	start_timer_from_zero (timers, 1);
-	stage2_cpu_start = process_cpu_seconds ();
-
-// Experimental EDS stage 2 (undocumented opt-in)
-
-	if (ecmdata.stage2_eds) {
-		end_sieve (ecmdata.sieve_info), ecmdata.sieve_info = NULL;
-		bool	roundoff_error;
-		stop_reason = ecm_eds_stage2 (&ecmdata, allowable_maxerr, &roundoff_error);
-		if (roundoff_error) goto err;
-		if (stop_reason) goto possible_lowmem;
-		if (ecmdata.factor != NULL) {
-			ecmdata.state = ECM_STATE_STAGE2;
-			goto bingo;
-		}
-		goto stage2_done;
-	}
-
-// Polymult stage 2 does not need a prime sieve
-
-//GW: should we end the sieve - it might be re-usable in next curve  (do we call start sieve with corrent ending p value?)
-	end_sieve (ecmdata.sieve_info), ecmdata.sieve_info = NULL;
 
 /* Output a useful message regarding memory usage */
 
@@ -11041,6 +10968,39 @@ start_timer_from_zero (timers, 0);
 	mQ_term_array (&ecmdata);
 	normalize_pool_term (&ecmdata);
 
+/* All done except for the final GCD, go do it. */
+
+	goto stage2_done;
+
+/*---------------------------------------------------------------------
+|	ECM stage 2 using elliptic divisibility sequences (EDS).
+|	Method described at https://www.mersenneforum.org/node/1132870#post1132870
++---------------------------------------------------------------------*/
+
+ecm_eds:
+	start_timer_from_zero (timers, 1);
+
+/* Output a useful message regarding memory usage */
+
+	sprintf (buf, "Using %uMB of memory.  EDS stage 2.  D: %d, %" PRIu64 " relative primes.\n", memused, ecmdata.D, ecmdata.poly_size);
+	OutputStr (thread_num, buf);
+
+// EDS stage 2
+
+	bool	roundoff_error;
+	stop_reason = ecm_eds_stage2 (&ecmdata, allowable_maxerr, &roundoff_error);
+	if (roundoff_error) goto err;
+	if (stop_reason) goto possible_lowmem;
+	if (ecmdata.factor != NULL) {
+		ecmdata.state = ECM_STATE_STAGE2;
+		goto bingo;
+	}
+	goto stage2_done;
+
+/*---------------------------------------------------------------------
+|    Common stage 2 ending.  Only the GCD final GCD is left to do.    |
++--------------------------------------------------------------------*/
+
 /* Compute the new Kruppa-adjusted B2 work completed.  This is needed when curves are run with different optimal B2 values due to */
 /* changing available memory.  The Primenet server expects just one B2 value representing the work done. */
 
@@ -11059,13 +11019,6 @@ stage2_done:
 	ecm_stage1_memory_usage (thread_num, &ecmdata);					// Let other high memory workers resume
 	end_timer (timers, 1);
 	end_timer (&stage2_timer, 0);
-	if (IniGetInt (INI_FILE, "EcmStage2TimingResults", 0)) {
-		sprintf (buf, "S2TIMING type=%s N=%s curve=%" PRIu32 " B1=%" PRIu64 " B2=%" PRIu64 " time=%.3f cpu=%.3f transforms=%" PRIu64 " memMB=%u fftlen=%lu threads=%d D=%" PRIu32 " poly=%" PRIu64 " worth=%.4f\n",
-			 ecmdata.stage2_eds && ecmdata.stage2_type == ECM_STAGE2_POLYMULT ? "eds" : ecmdata.stage2_type == ECM_STAGE2_POLYMULT ? "poly" : "pair",
-			 ecmdata.N_short_string_rep, ecmdata.curve, ecmdata.B, ecmdata.C, timer_value (timers, 1), process_cpu_seconds () - stage2_cpu_start, gw_get_fft_count (&ecmdata.gwdata), memused,
-			 gwfftlen (&ecmdata.gwdata), ecmdata.stage2_threads, ecmdata.D, ecmdata.poly_size, kruppa_adjust (ecmdata.C, ecmdata.B));
-		writeResults (buf);
-	}
 	sprintf (buf, "Stage 2 complete. %" PRIu64 " transforms, %lu modular inverses. Total time: ", gw_get_fft_count (&ecmdata.gwdata), ecmdata.modinv_count);
 	print_timer (timers, 1, buf, TIMER_NL | TIMER_CLR);
 	OutputStr (thread_num, buf);
@@ -11180,8 +11133,9 @@ no_more_curves:
 	strcat (JSONbuf, ", \"worktype\":\"ECM\"");
 	sprintf (JSONbuf+strlen(JSONbuf), ", \"b1\":%" PRIu64 ", \"b2\":%" PRIu64, ecmdata.B, ecmdata.average_B2);
 	sprintf (JSONbuf+strlen(JSONbuf), ", \"d\":%d", ecmdata.D);
-	if (ecmdata.stage2_type == ECM_STAGE2_POLYMULT) {
-		sprintf (JSONbuf+strlen(JSONbuf), ", \"poly-size\":%" PRIu64, ecmdata.poly_size);
+	if (ecmdata.stage2_type != ECM_STAGE2_PAIRING) {
+		if (ecmdata.stage2_type == ECM_STAGE2_POLYMULT) sprintf (JSONbuf+strlen(JSONbuf), ", \"poly-size\":%" PRIu64, ecmdata.poly_size);
+		if (ecmdata.stage2_type == ECM_STAGE2_EDS) sprintf (JSONbuf+strlen(JSONbuf), ", \"EDS\":{}");
 		sprintf (JSONbuf+strlen(JSONbuf), ", \"stage2-fft-length\":%lu", gwfftlen (&ecmdata.gwdata));
 	}
 	sprintf (JSONbuf+strlen(JSONbuf), ", \"curves\":%u", w->curves_to_do);
@@ -11302,8 +11256,9 @@ bingo:	stage = (ecmdata.state > ECM_STATE_MIDSTAGE) ? 2 : (ecmdata.state > ECM_S
 	if (ecmdata.state > ECM_STATE_MIDSTAGE) {
 		sprintf (JSONbuf+strlen(JSONbuf), ", \"b2\":%" PRIu64, ecmdata.C);
 		sprintf (JSONbuf+strlen(JSONbuf), ", \"d\":%d", ecmdata.D);
-		if (ecmdata.stage2_type == ECM_STAGE2_POLYMULT) {
-			sprintf (JSONbuf+strlen(JSONbuf), ", \"poly-size\":%" PRIu64, ecmdata.poly_size);
+		if (ecmdata.stage2_type != ECM_STAGE2_PAIRING) {
+			if (ecmdata.stage2_type == ECM_STAGE2_POLYMULT) sprintf (JSONbuf+strlen(JSONbuf), ", \"poly-size\":%" PRIu64, ecmdata.poly_size);
+			if (ecmdata.stage2_type == ECM_STAGE2_EDS) sprintf (JSONbuf+strlen(JSONbuf), ", \"EDS\":{}");
 			sprintf (JSONbuf+strlen(JSONbuf), ", \"stage2-fft-length\":%lu", gwfftlen (&ecmdata.gwdata));
 		}
 	}
