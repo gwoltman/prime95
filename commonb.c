@@ -37,6 +37,7 @@ static const char READFILEERR[] = "Error reading intermediate file: %s\n";
 static const char WRITEFILEERR[] = "Error writing intermediate file: %s\n";
 static const char ALTSAVE_MSG[] = "Trying backup intermediate file: %s\n";
 const char ALLSAVEBAD_MSG[] = "All intermediate files bad.  Temporarily abandoning work unit.\n";
+static const char SPOOLFAILMSG[] = "Unable to save the result for the PrimeNet server.  Keeping this work unit and its save files.\n";
 
 /* PauseWhileRunning globals */
 
@@ -7331,7 +7332,16 @@ begin:	gwinit (&lldata.gwdata);
 		pkt.fftlen = gwfftlen (&lldata.gwdata);
 		pkt.done = TRUE;
 		strcpy (pkt.JSONmessage, JSONbuf);
-		spoolMessage (PRIMENET_ASSIGNMENT_RESULT, &pkt);
+		// If the result cannot be saved for the server (most likely the disk is full), keep the work unit and its save files and try again
+		// every five minutes.  If the program is stopped first, the test resumes from its last save file.
+		while (!spoolMessage (PRIMENET_ASSIGNMENT_RESULT, &pkt)) {
+			OutputBoth (thread_num, SPOOLFAILMSG);
+			stop_reason = SleepFive (thread_num);
+			if (stop_reason) {
+				lucasDone (&lldata);
+				return (stop_reason);
+			}
+		}
 	}
 
 /* Delete the continuation files - assuming the results file write was successful. */
@@ -13590,7 +13600,13 @@ pushg(&gwdata.gdata, 2);}
 		}
 		pkt.done = TRUE;
 		strcpy (pkt.JSONmessage, JSONbuf);
-		spoolMessage (PRIMENET_ASSIGNMENT_RESULT, &pkt);
+		// If the result cannot be saved for the server (most likely the disk is full), keep the work unit and its save files and try again
+		// every five minutes.  If the program is stopped first, the test resumes from its last save file.
+		while (!spoolMessage (PRIMENET_ASSIGNMENT_RESULT, &pkt)) {
+			OutputBoth (thread_num, SPOOLFAILMSG);
+			stop_reason = SleepFive (thread_num);
+			if (stop_reason) goto exit;
+		}
 	}
 
 /* Delete the continuation files. */
