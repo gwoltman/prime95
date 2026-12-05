@@ -46,6 +46,11 @@ LIBS = -lm -lpthread -Wl,-Bstatic -lhwloc -Wl,-Bstatic -lcurl -Wl,-Bdynamic -lrt
 else
 LIBS = -lm -lpthread -lhwloc -lcurl -lrt -lstdc++ -ldl -lgmp
 endif
+# PIEFLAG is empty by default, which leaves the choice of PIE or non-PIE to the compiler's default.
+# "make PIEFLAG=-no-pie" (gcc 6 or later) links a non-PIE executable, which silences the two ld warnings
+# about relocations in the read-only code of gwnum.a's assembly objects, at the cost of ASLR for the executable.
+PIEFLAG =
+LDFLAGS += $(PIEFLAG)
 FACTOR = factor64.o
 endif
 
