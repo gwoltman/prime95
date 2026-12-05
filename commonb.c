@@ -327,7 +327,7 @@ uint32_t get_ranked_num_threads (
 {
 	if (!hyperthreading) return (num_cores);
 	uint32_t num_threads = 0;
-	for (uint32_t core = base_core_num; core < (int) HW_NUM_CORES && core < base_core_num + num_cores; core++)
+	for (uint32_t core = base_core_num; core < HW_NUM_CORES && core < base_core_num + num_cores; core++)
 		num_threads += HW_CORES[get_ranked_core(core)].num_threads;
 	return (num_threads);
 }
@@ -412,7 +412,7 @@ void SetPriority (
 #endif
 	char	logical_CPU_string[255];
 	char	logical_CPU_substring[255];
-	char	buf[255];
+	char	buf[400];		/* Large enough for a message prefix plus a full logical_CPU_string */
 
 /* Call OS-specific routine to set the priority */
 
@@ -2726,6 +2726,7 @@ void implementThrottle (
 	int	thread_num)
 {
 	int	totaltime;
+	(void) thread_num;		/* Unused, but part of the timed event interface */
 
 /* Every 0.1 seconds see if we should resume processing.  We check */
 /* frequently so that we can be responsive to an ESC or terminate command. */
@@ -2951,7 +2952,7 @@ int LaunchWorkers (
 	ld->num_threads = NUM_WORKERS;
 	LAUNCH_TYPE = LD_CONTINUE;
 	create_worker_windows (NUM_WORKERS);
-	ld->num_to_mark_active = (thread_num == ALL_WORKERS ? NUM_WORKERS : -thread_num);
+	ld->num_to_mark_active = (thread_num == ALL_WORKERS ? (int) NUM_WORKERS : -thread_num);
 	if (wait_flag) {
 		gwthread_create_waitable (&thread_handle, &Launcher, ld);
 		gwthread_wait_for_exit (&thread_handle);
@@ -3251,7 +3252,7 @@ again:	clearThreadHandleArray ();
 void LauncherDispatch (void *arg)
 {
 	struct LaunchData *ld;
-	int	stop_reason;
+	int	stop_reason = 0;
 
 	ld = (struct LaunchData *) arg;
 
@@ -3262,7 +3263,7 @@ void LauncherDispatch (void *arg)
 		int	totaltime;
 
 		title (ld->thread_num, "Waiting to start");
-		sprintf (buf, "Waiting %d seconds to stagger worker starts.\n", ld->delay_amount);
+		snprintf (buf, sizeof (buf), "Waiting %d seconds to stagger worker starts.\n", ld->delay_amount);
 		OutputStr (ld->thread_num, buf);
 
 		for (totaltime = 0; totaltime < ld->delay_amount * 1000; totaltime += 100) {
@@ -3632,7 +3633,7 @@ int testUniqueFileName (
 {
 static	int	USED_FILENAMES_MUTEX_INITIALIZED = FALSE;
 static	gwmutex	USED_FILENAMES_MUTEX;
-static	char	USED_FILENAMES[MAX_NUM_WORKERS][32];
+static	char	USED_FILENAMES[MAX_NUM_WORKERS][SAVE_FILENAME_SIZE];
 	int	i;
 
 /* Initialize the lock and used file array */
@@ -3668,7 +3669,7 @@ void uniquifySaveFile (
 	int	thread_num,
 	char	*filename)
 {
-	char	original_filename[32];
+	char	original_filename[SAVE_FILENAME_SIZE];
 	int	i;
 
 /* Remember the orignal save file name */
@@ -3825,7 +3826,7 @@ void saveFileBad (
 	readSaveFileState *state)
 {
 	char	buf[256];
-	char	filename[256];
+	char	filename[96];		/* base_filename is [80]; leave room for the appended suffix */
 	int	i, maxbad;
 
 /* Print an error message indicating failure to read the save file */
@@ -4411,7 +4412,7 @@ void factor_auxiliary_thread (void *arg)
 
 		gwmutex_lock (&facdata->thread_lock);
 		facdata->num_active_threads++;
-		if (facdata->num_active_threads == facdata->num_threads - 1) {
+		if (facdata->num_active_threads == (unsigned int) (facdata->num_threads - 1)) {
 			gwevent_reset (&facdata->thread_work_to_do);
 			gwevent_signal (&facdata->all_threads_started);
 		}
@@ -4617,7 +4618,7 @@ memerr:		OutputStr (thread_num, "Error allocating memory for trial factoring.\n"
 		for (num_small_primes = 0; num_small_primes < estimated_num_primes; ) {
 			prime = (int) sieve (sieve_info);
 			if (prime > maxprime) break;
-			if (prime == p) continue;				// Rare case: TF where exponent <= maxprime
+			if ((unsigned long) prime == p) continue;		// Rare case: TF where exponent <= maxprime
 			if (num_siever_groups % prime == 0) continue;		// Don't add primes that are handled by facdist
 			if (facdata->initsieve_primes % prime == 0) continue;	// Don't add primes that are handled by initsieve
 			*primearray++ = prime;	// Save the small prime
@@ -4810,6 +4811,7 @@ int factorPassSetup (
 	struct facasm_data *asm_data = facdata->asm_data;
 	uint32_t fachsw, facmsw;
 	unsigned int i, j, bits_in_factor;
+	(void) thread_num;		/* Unused, but the other factoring routines take a thread number */
 
 /* Save the factoring pass */
 
@@ -5217,7 +5219,7 @@ int factorChunkMultithreaded (		/* Return TRUE when there is no more work to do 
 
 		else {
 			int	i, best_siever;
-			uint64_t score, best_score_thusfar;
+			uint64_t score, best_score_thusfar = 0;	/* Only read once best_siever is set */
 
 			// Mark our old siever unassigned if the siever was assigned to this thread
 			if (siever->last_thread_used == aux_thread_num) siever->state = SIEVER_INACTIVE;
@@ -5409,7 +5411,7 @@ void factorFindSmallestNotTFed (
 	fachandle *facdata)		/* Handle returned by factorSetup */
 {
 	int	i, j;
-	uint64_t smallest, temp;
+	uint64_t smallest = 0xFFFFFFFFFFFFFFFFULL, temp;
 	struct facasm_data *asm_data = facdata->asm_data;
 
 /* Search for the smallest sieved area.  If there are no sieved areas, we'll end up */
@@ -5419,7 +5421,7 @@ void factorFindSmallestNotTFed (
 	for (i = 0; i < facdata->num_sievers; i++) {
 		temp = (facdata->sievers[i].next_sieve_first_factor[0] << 32) +
 		       (facdata->sievers[i].next_sieve_first_factor[1] >> 32);
-		if (i == 0 || temp < smallest) smallest = temp;
+		if (temp < smallest) smallest = temp;
 	}
 	for (i = 0; i < facdata->num_pools; i++) {
 		for (j = 0; j < facdata->num_sieve_areas_per_pool; j++) {
@@ -5474,7 +5476,8 @@ int primeFactor (
 	unsigned long test_bits;	/* How far to factor to */
 	long	factor_found;		/* Returns true if factor found */
 	int	fd;			/* Continuation file handle or zero */
-	int	first_iter_msg, continuation, stop_reason, find_smaller_factor;
+	int	first_iter_msg, continuation, stop_reason;
+	int	find_smaller_factor = FALSE;	/* Only read once factor_found is TRUE */
 	unsigned long endpthi, endptlo;
 	double	endpt, startpt;		/* For computing percent complete */
 	unsigned long pass;		/* Factoring pass 0 through 15 */
@@ -5482,8 +5485,8 @@ int primeFactor (
 					/* at a time */
 	readSaveFileState read_save_file_state; /* Manage savefile names during reading */
 	writeSaveFileState write_save_file_state; /* Manage savefile names during writing */
-	char	filename[32];
-	char	buf[200], JSONbuf[4000], str[80];
+	char	filename[SAVE_FILENAME_SIZE];
+	char	buf[201], JSONbuf[4000], str[80];	/* buf: formatMsgForResultsFile returns up to 200 characters plus the null */
 	double	timers[2];
 
 /* Init */
@@ -5642,7 +5645,7 @@ begin:	factor_found = 0;
 
 	    end_bits = (bits < 60) ? 60 : bits + 1;
 	    if (end_bits > test_bits) end_bits = test_bits;
-	    sprintf (w->stage, "TF%d", end_bits);
+	    snprintf (w->stage, sizeof (w->stage), "TF%d", end_bits);
 
 /* Compute the ending point for each pass */
 
@@ -5901,7 +5904,7 @@ begin:	factor_found = 0;
 				strcpy (pkt.factor, str);
 				pkt.start_bits = (bits < report_bits) ? (unsigned int) w->sieve_depth : bits;
 				pkt.done = !find_smaller_factor;
-				strcpy (pkt.JSONmessage, JSONbuf);
+				JSONcopyToPacket (pkt.JSONmessage, sizeof (pkt.JSONmessage), JSONbuf);
 				spoolMessage (PRIMENET_ASSIGNMENT_RESULT, &pkt);
 			}
 		} while (getAnotherFactorIfAny (&facdata));
@@ -5986,7 +5989,7 @@ nextpass:	;
 			pkt.start_bits = start_bits;
 			pkt.end_bits = end_bits;
 			pkt.done = (w->work_type == WORK_FACTOR) && (end_bits >= test_bits);
-			strcpy (pkt.JSONmessage, JSONbuf);
+			JSONcopyToPacket (pkt.JSONmessage, sizeof (pkt.JSONmessage), JSONbuf);
 			spoolMessage (PRIMENET_ASSIGNMENT_RESULT, &pkt);
 		}
 	    }
@@ -6320,7 +6323,7 @@ int make_error_count_message (
 	int	count_repeatable, count_suminp, count_roundoff, count_illegal_sumout, count_total;
 	int	count_jacobi, count_gerbicz, count_bad_errors;
 	int	force_high_confidence;
-	char	local_buf[400], counts_buf[200], confidence[25];
+	char	local_buf[400], counts_buf[256], confidence[25];	/* counts_buf: all error counts saturated is 223 characters plus null */
 
 /* Massage input argument */
 
@@ -6658,7 +6661,7 @@ int prime (
 	unsigned long iters;
 	readSaveFileState read_save_file_state; /* Manage savefile names during reading */
 	writeSaveFileState write_save_file_state; /* Manage savefile names during writing */
-	char	filename[32];
+	char	filename[SAVE_FILENAME_SIZE];
 	double	timers[2];
 	double	inverse_p;
 	double	reallyminerr = 1.0;
@@ -7224,7 +7227,7 @@ begin:	gwinit (&lldata.gwdata);
 /* Write a save file every INTERIM_FILES iterations. */
 
 		if (interim_file) {
-			char	interimfile[32];
+			char	interimfile[80];	/* tempFileName (<= 49 chars) + "." + %03ld (<= 20 chars) + null */
 			writeSaveFileState state;
 			sprintf (interimfile, "%s.%03ld", filename, counter / INTERIM_FILES);
 			writeSaveFileStateInit (&state, interimfile, 0);
@@ -7330,7 +7333,7 @@ begin:	gwinit (&lldata.gwdata);
 		sprintf (pkt.error_count, "%08lX", error_count);
 		pkt.fftlen = gwfftlen (&lldata.gwdata);
 		pkt.done = TRUE;
-		strcpy (pkt.JSONmessage, JSONbuf);
+		JSONcopyToPacket (pkt.JSONmessage, sizeof (pkt.JSONmessage), JSONbuf);
 		spoolMessage (PRIMENET_ASSIGNMENT_RESULT, &pkt);
 	}
 
@@ -7752,7 +7755,7 @@ int selfTestInternal (
 	llhandle lldata;
 	unsigned long k, limit;
 	unsigned int i, iter;
-	char	buf[256], addl_msg[80];
+	char	buf[400], addl_msg[80];	/* buf must hold a message plus a 200 character FFT description */
 //	char	iniName[32];
 	time_t	start_time, current_time;
 	int	alternate_in_place, in_place, stop_reason;
@@ -7848,7 +7851,7 @@ int selfTestInternal (
 /* Output start message */
 
 		gwfft_description (&lldata.gwdata, fft_desc);
-		sprintf (buf, SELF1, iter, addl_msg, ll_iters, in_place ? "in-place " : "", p, fft_desc);
+		snprintf (buf, sizeof (buf), SELF1, iter, addl_msg, ll_iters, in_place ? "in-place " : "", p, fft_desc);
 		OutputStr (thread_num, buf);
 
 /* Allocate gwnums to eat up the available memory */
@@ -8202,7 +8205,7 @@ int tortureTest (
 	int	data_index[500];	/* Last exponent tested for each FFT length */
 	int	test_time, disabled_cpu_flags;
 	int	tests_completed, self_test_errors, self_test_warnings;
-	int	i, run_indefinitely, stop_reason;
+	int	i, stop_reason;
 	unsigned long fftlen, min_fft, max_fft, max_small_fftlen;
 	time_t	start_time;
 	unsigned int memory;		/* Memory this worker can use during torture test */
@@ -8256,11 +8259,9 @@ int tortureTest (
 /* each FFT length.  If we ever decide to resupport this option, add */
 /* a run_indefinitely argument and change the output message below. */
 
-loop:	run_indefinitely = TRUE;
-
 /* Output a torture test starting message */
 
-	OutputStr (thread_num, TORTURE1);
+loop:	OutputStr (thread_num, TORTURE1);
 	OutputStr (thread_num, TORTURE2);
 
 /* Determine fft lengths we should run and allocate a big block of memory to test. */
@@ -8619,7 +8620,7 @@ int primeSieveTest (
 	int	thread_num)
 {
 	fachandle facdata;
-	char	buf[500];
+	char	buf[600];		/* Large enough for a message plus a 480 character factor */
 	FILE	*fd;
 	unsigned long p;
 	int	stop_reason;
@@ -8659,7 +8660,7 @@ int primeSieveTest (
 			if (fachi >= 268435456 ||
 			    (fachi >= 4194304 && !(CPU_FLAGS & CPU_FMA3)) ||
 			    (fachi >= 16384 && !(CPU_FLAGS & CPU_SSE2))) {
-				sprintf (buf, "%ld %s factor too big.\n", p, fac);
+				snprintf (buf, sizeof (buf), "%ld %s factor too big.\n", p, fac);
 				OutputBoth (thread_num, buf);
 				goto nextp;
 			}
@@ -8668,7 +8669,7 @@ int primeSieveTest (
 /* See if p is too small (less than 2^44) */
 
 		if (fachi == 0 && facmid < 0x1000) {
-			sprintf (buf, "%ld %s factor too small.\n", p, fac);
+			snprintf (buf, sizeof (buf), "%ld %s factor too small.\n", p, fac);
 			OutputBoth (thread_num, buf);
 			goto nextp;
 		}
@@ -8711,7 +8712,7 @@ int primeSieveTest (
 			return (stop_reason);
 		}
 		if (fachi >= 16384 && !(facdata.asm_data->cpu_flags & (CPU_SSE2 | CPU_AVX2 | CPU_FMA3 | CPU_AVX512F))) {
-			sprintf (buf, "%ld %s factor too big.\n", p, fac);
+			snprintf (buf, sizeof (buf), "%ld %s factor too big.\n", p, fac);
 			OutputBoth (thread_num, buf);
 			factorDone (&facdata);
 			goto nextp;
@@ -8740,9 +8741,9 @@ int primeSieveTest (
 				if (facdata.asm_data->FACHSW == fachi &&
 				    facdata.asm_data->FACMSW == facmid &&
 				    facdata.asm_data->FACLSW == faclo) {
-					sprintf (buf, "%ld %s factored OK.\n", p, fac);
+					snprintf (buf, sizeof (buf), "%ld %s factored OK.\n", p, fac);
 				} else {
-					sprintf (buf, "%ld %s different factor found.\n", p, fac);
+					snprintf (buf, sizeof (buf), "%ld %s different factor found.\n", p, fac);
 				}
 				OutputSomewhere (thread_num, buf);
 				factorDone (&facdata);
@@ -8756,7 +8757,7 @@ int primeSieveTest (
 
 /* Uh oh. */
 
-bad:		sprintf (buf, "%ld %s factor not found.\n", p, fac);
+bad:		snprintf (buf, sizeof (buf), "%ld %s factor not found.\n", p, fac);
 		OutputBoth (thread_num, buf);
 
 /* If an escape key was hit, write out the results and return */
@@ -9248,7 +9249,7 @@ int factorBench (
 	double	best_time;
 	char	buf[512];
 	int	bit_lengths[] = {61, 62, 63, 64, 65, 66, 67, 75, 76, 77};
-	int	res, stop_reason;
+	int	stop_reason;
 	double	timers[2];
 
 /* Keep the other CPU cores busy.  This should prevent "turbo boost" from kicking in. */
@@ -9298,7 +9299,7 @@ int factorBench (
 
 /* Do one "iteration" untimed, to prime the caches. */
 
-		res = factorChunk (&facdata);
+		(void) factorChunk (&facdata);
 		(void) factorChunksProcessed (&facdata);
 
 /* Time 10 iterations. Take best time. */
@@ -9314,7 +9315,7 @@ int factorBench (
 			}
 			clear_timers (timers, sizeof (timers) / sizeof (timers[0]));
 			start_timer (timers, 0);
-			res = factorChunk (&facdata);
+			(void) factorChunk (&facdata);
 			end_timer (timers, 0);
 			if (j == 0 || timers[0] < best_time) best_time = timers[0] / factorChunksProcessed (&facdata);
 		}
@@ -9561,7 +9562,7 @@ int primeBenchMultipleWorkersInternal (
 		    for (hypercpus = 1; hypercpus <= 2; hypercpus++) {
 			if (hypercpus > 1 && (HW_NUM_CORES == HW_NUM_THREADS || !bench_hyperthreading)) break;
 			/* If the OS cannot set affinity, then we can only bench hyperthreading on all CPUs */
-			if (!OS_CAN_SET_AFFINITY && hypercpus > 1 && cpus != HW_NUM_CORES) continue;
+			if (!OS_CAN_SET_AFFINITY && hypercpus > 1 && cpus != (int) HW_NUM_CORES) continue;
 			for (workers = min_workers; workers <= cpus && workers <= max_workers; workers += incr_workers) {
 			    int	nodes_left, workers_left, node, worker_num, cores_left, core_num;
 			    int efficiency_workers, unused_cores_left;
@@ -9615,7 +9616,7 @@ int primeBenchMultipleWorkersInternal (
 			    worker_num = 0;
 			    node = 0;
 			    while (workers_left) {
-				int	nodes_to_use, cores_this_nodeset, unused_cores_this_nodeset, workers_this_nodeset, nodesets_left;
+				int	nodes_to_use, cores_this_nodeset, unused_cores_this_nodeset = 0, workers_this_nodeset, nodesets_left;
 
 				// Calculate the number of cores in this set of threading nodes.  Multiple nodes occur when there are fewer
 				// workers left than nodes left.  One or more workers must use multiple nodes.
@@ -9644,7 +9645,7 @@ int primeBenchMultipleWorkersInternal (
 
 					// If we've reached the first efficiency node, add back in the number of efficiency cores and workers
 					// so that we now divide efficiency cores as evenly as possible amongst the efficiency nodes.
-					if (node == HW_NUM_COMPUTE_THREADING_NODES) {
+					if (node == (int) HW_NUM_COMPUTE_THREADING_NODES) {
 						nodes_left += HW_NUM_THREADING_NODES - HW_NUM_COMPUTE_THREADING_NODES;
 						cores_left += HW_NUM_CORES - HW_NUM_COMPUTE_CORES;
 						if (cpus > (int) HW_NUM_COMPUTE_CORES) unused_cores_left += HW_NUM_CORES - cpus;
@@ -9765,7 +9766,7 @@ int primeBenchMultipleWorkersInternal (
 /* all-cores timings for FFT lengths from 1M on up.  These timings should prove more useful in */
 /* comparing which CPUs are the most powerful. */
 
-			    if (!all_bench && is_a_5678 && !plus1 && cpus == HW_NUM_CORES && hypercpus == 1 && fftlen / 1024 >= 1024)
+			    if (!all_bench && is_a_5678 && !plus1 && cpus == (int) HW_NUM_CORES && hypercpus == 1 && fftlen / 1024 >= 1024)
 				add_bench_data_to_pkt (pkt, "TP%luK", fftlen, throughput, FALSE);
 
 /* Benchmark next FFT */
@@ -9938,7 +9939,7 @@ void autoBench (void)
 		// Always auto-bench using all the cores.  Prime95 always calls gwset_bench_cores with HW_NUM_CORES.
 		num_cores = HW_NUM_CORES;
 	}
-	num_workers = BENCH_NUM_WORKERS ? BENCH_NUM_WORKERS : NUM_WORKERS; /* Use gwnum.txt override or default to all workers */
+	num_workers = BENCH_NUM_WORKERS ? BENCH_NUM_WORKERS : (int) NUM_WORKERS; /* Use gwnum.txt override or default to all workers */
 
 /* Get some ini file overrides for autobenching criteria. */
 
@@ -10231,9 +10232,9 @@ int primeBench (
 	    if (hypercpu > 1 && !bench_hyperthreading) break;
 	    if (hypercpu > 1 && HW_NUM_CORES == HW_NUM_THREADS) break;
 	    /* Only bench hyperthreading on one core and all cores */
-	    if (hypercpu > 1 && cores != 1 && cores != HW_NUM_COMPUTE_CORES && cores != HW_NUM_CORES) continue;
+	    if (hypercpu > 1 && cores != 1 && cores != (int) HW_NUM_COMPUTE_CORES && cores != (int) HW_NUM_CORES) continue;
 	    /* If the OS cannot set affinity, then we can only bench hyperthreading on all cores */
-	    if (!OS_CAN_SET_AFFINITY && hypercpu > 1 && cores != HW_NUM_CORES) continue;
+	    if (!OS_CAN_SET_AFFINITY && hypercpu > 1 && cores != (int) HW_NUM_CORES) continue;
 	    /* Output a message if using multi-threaded FFT */
 	    if (cores > 1 || hypercpu > 1) {
 	      if (! (CPU_FLAGS & CPU_SSE2)) continue;  // Only SSE2 and later code supports multi-threaded FFTs
@@ -10399,7 +10400,7 @@ int primeBench (
 /* timings for FFT lengths from 1M on up.  These timings should prove more useful in */
 /* comparing which CPU is are most powerful. */
 
-		  if (!all_bench && is_a_5678 && !plus1 && cores == HW_NUM_COMPUTE_CORES && hypercpu == 1 && fftlen / 1024 >= 1024)
+		  if (!all_bench && is_a_5678 && !plus1 && cores == (int) HW_NUM_COMPUTE_CORES && hypercpu == 1 && fftlen / 1024 >= 1024)
 			add_bench_data_to_pkt (&pkt, "AC%luK", fftlen, timer_value (timers, 0), TRUE);
 
 /* Time next FFT */
@@ -10502,6 +10503,7 @@ void createProofResiduesFile (
 	int	fd, i, j;
 	uint64_t total_size, randomizer, *p;
 	char	buf[65536];
+	(void) gwdata;			/* Unused, but the other proof file routines take a gwhandle */
 
 // Create the file to hold the interim proof residues
 
@@ -10523,7 +10525,7 @@ void createProofResiduesFile (
 
 		// Create a buffer filled with random data
 		srand ((unsigned) time (NULL));
-		for (i = 0; i < sizeof (buf); i++) buf[i] = rand() & 0xFF;
+		for (i = 0; i < (int) sizeof (buf); i++) buf[i] = rand() & 0xFF;
 
 		// Calculate how much disk space we need to fill
 		if (!ps->md5_residues)
@@ -10571,7 +10573,7 @@ void createProofResiduesFile (
 			// More randomizing the data
 			p = (uint64_t *) buf;
 			randomizer = p[i & (sizeof (buf) / 8 - 1)] << 1;
-			for (j = 0; j < sizeof (buf) / 8; j++) *p++ ^= randomizer;
+			for (j = 0; j < (int) (sizeof (buf) / 8); j++) *p++ ^= randomizer;
 		}
 	}
 
@@ -10968,7 +10970,7 @@ int generateProofFile (
 	char	proof_hash[33])		/* Returned MD5 hash of the entire proof file */
 {
 	int	proofgen_waits;
-	char	buf[512], filename[32], proof_filename[500], tmp_proof_filename[504];
+	char	buf[1100], filename[SAVE_FILENAME_SIZE], proof_filename[500], tmp_proof_filename[504];	/* buf: a message naming two proof filenames */
 
 // Mihai's explanation for how a proof construction works for proof power N:
 //	Hashes must all be derived from the final residue B
@@ -11067,25 +11069,34 @@ int generateProofFile (
 		MD5Update (&context, buf, (unsigned int) strlen (buf));
 
 		// Output number.  Enclose non-Mersennes with known factors in parentheses.  Append known factors.
-		char *bigbuf = (char *) buf;
-		if (w->known_factors != NULL) bigbuf = (char *) malloc (512 + strlen (w->known_factors));
-		sprintf (bigbuf, "NUMBER=");
-		if ((w->k != 1.0 || w->c != -1) && w->known_factors != NULL) strcat (bigbuf, "(");
-		strcat (bigbuf, gwmodulo_as_string (gwdata));
-		if ((w->k != 1.0 || w->c != -1) && w->known_factors != NULL) strcat (bigbuf, ")");
+		// The known factors list comes from worktodo.txt and can be far longer than buf, so size this line to fit:
+		// "NUMBER=" + "(" + number + ")" + "/" + known factors + "\n" + null.
+		{
+		char	*numline;
+		numline = (char *) malloc (strlen (gwmodulo_as_string (gwdata)) + (w->known_factors != NULL ? strlen (w->known_factors) : 0) + 12);
+		if (numline == NULL) {
+			OutputBoth (ps->thread_num, "Error allocating memory for proof file header.\n");
+			goto pfail;
+		}
+		sprintf (numline, "NUMBER=");
+		if ((w->k != 1.0 || w->c != -1) && w->known_factors != NULL) strcat (numline, "(");
+		strcat (numline, gwmodulo_as_string (gwdata));
+		if ((w->k != 1.0 || w->c != -1) && w->known_factors != NULL) strcat (numline, ")");
 		if (w->known_factors != NULL) {		// Output known factors list
 			char	*p;
-			sprintf (bigbuf + strlen (bigbuf), "/%s", w->known_factors);
-			while ((p = strchr (bigbuf, ',')) != NULL) *p = '/';
+			sprintf (numline + strlen (numline), "/%s", w->known_factors);
+			while ((p = strchr (numline, ',')) != NULL) *p = '/';
 		}
-		strcat (bigbuf, "\n");
-		if (_write (fdout, bigbuf, (unsigned int) strlen (bigbuf)) != (int) strlen (bigbuf)) {
+		strcat (numline, "\n");
+		if (_write (fdout, numline, (unsigned int) strlen (numline)) != (int) strlen (numline)) {
+			free (numline);
 			OutputBoth (ps->thread_num, "Error writing proof file header.\n");
 			OutputBothErrno (ps->thread_num);
 			goto pfail;
 		}
-		MD5Update (&context, bigbuf, (unsigned int) strlen (bigbuf));
-		if (w->known_factors != NULL) free (bigbuf);
+		MD5Update (&context, numline, (unsigned int) strlen (numline));
+		free (numline);
+		}
 
 		// Get the header size
 		proof_header_size = _lseeki64 (fdout, 0, SEEK_CUR);
@@ -11588,7 +11599,7 @@ int readPRPSaveFile (
 		if (!read_long (fd, &savefile_two_power_opt, &sum)) goto err;
 		// This test causes PRP test to restart from scratch if PRPStraightForward option is changed.
 		// Alternatively we could re-init PRP code with two_power_opt toggled.
-		if (ps->two_power_opt != savefile_two_power_opt) goto err;
+		if ((unsigned long) ps->two_power_opt != savefile_two_power_opt) goto err;
 	} else {
 		savefile_prp_base = 3;
 		ps->units_bit = 0;
@@ -11604,11 +11615,11 @@ int readPRPSaveFile (
 		unsigned long savefile_state, savefile_residue_type, savefile_error_check_type;
 		// We might be able to handle some mismatched residue types, for now don't since this should never happen
 		if (!read_long (fd, &savefile_residue_type, &sum)) goto err;
-		if (savefile_residue_type != ps->residue_type) goto err;
+		if (savefile_residue_type != (unsigned long) ps->residue_type) goto err;
 		// We could handle some mismatched error check types by looking at the state
 		// variable, for now don't since this should never happen
 		if (!read_long (fd, &savefile_error_check_type, &sum)) goto err;
-		if (savefile_error_check_type != ps->error_check_type) goto err;
+		if (savefile_error_check_type != (unsigned long) ps->error_check_type) goto err;
 		if (!read_long (fd, &savefile_state, &sum)) goto err;
 		ps->state = savefile_state;
 		if (!read_long (fd, &ps->alt_units_bit, &sum)) goto err;
@@ -11958,21 +11969,21 @@ int prp (
 	double	best_iteration_time;
 	readSaveFileState read_save_file_state; /* Manage savefile names during reading */
 	writeSaveFileState write_save_file_state; /* Manage savefile names during writing */
-	char	filename[32];
+	char	filename[SAVE_FILENAME_SIZE];
 	char	buf[1000], JSONbuf[4000], fft_desc[200];
 	unsigned long last_counter = 0xFFFFFFFF;/* Iteration of last error */
 	int	maxerr_recovery_mode = 0;	/* Big roundoff err rerun */
 	double	last_maxerr = 0.0;
 	double	allowable_maxerr, output_adjustment, title_adjustment;
-	char	string_rep[80];
+	char	string_rep[104];		/* "(" + GWSTRING_REP (<= 59) + ")" + "/" + known factors (< 40) + null = 101 */
 	int	string_rep_truncated;
 	int	error_count_messages;
 	unsigned long restart_error_count = 0;	/* On a restart, use this error count rather than the one from a save file */
 	long	restart_counter = -1;		/* On a restart, this specifies how far back to rollback save files */
 	unsigned long excess_squarings;		/* Number of extra squarings we are doing in order to generate a PRP proof */
-	int	proof_next_interim_residue;	/* The next interim residue to output */
-	unsigned long proof_next_interim_residue_iter; /* The iteration where the next interim residue occurs */
-	unsigned long initiallog2k_iters, initial_nonproof_iters, final_residue_counter;
+	int	proof_next_interim_residue = 0;	/* The next interim residue to output */
+	unsigned long proof_next_interim_residue_iter = 0; /* The iteration where the next interim residue occurs */
+	unsigned long initiallog2k_iters, initial_nonproof_iters = 0, final_residue_counter;
 	uint64_t exp_checksum;			/* Checksum of exp to catch memory errors in exp */
 	int	proof_residue;			/* True if this iteration must output a PRP proof residue */
 	char	proof_hash[33];			/* 128-bit MD5 hash of the proof file */
@@ -12271,7 +12282,7 @@ begin:	N = exp = NULL;
 /* If N is one, the number is already fully factored.  Print an error message. */
 
 	if (isone (N)) {
-		sprintf (buf, "PRP test of one is not allowed.  Input string was: %s\n", string_rep);
+		sprintf (buf, "PRP test of one is not allowed.  Input string was: %s\n", gwmodulo_as_string (&gwdata));
 		OutputBoth (thread_num, buf);
 		stop_reason = STOP_WORK_UNIT_COMPLETE;
 		goto exit;
@@ -12445,7 +12456,11 @@ begin:	N = exp = NULL;
 // Generate the proof residues file name
 
 		IniGetString (INI_FILE, "ProofResiduesDir", ps.residues_filename, sizeof (ps.residues_filename), NULL);
-		DirPlusFilename (ps.residues_filename, filename);
+		if (!DirPlusFilename (ps.residues_filename, sizeof (ps.residues_filename) - strlen (".residues"), filename)) {
+			OutputBoth (thread_num, "ProofResiduesDir is too long to create the proof interim residues file name.\n");
+			stop_reason = STOP_FATAL_ERROR;
+			goto exit;
+		}
 		strcat (ps.residues_filename, ".residues");
 
 // James suggests creating and allocating the proof residues file after outputting a message letting the user know the file's size.
@@ -12695,7 +12710,7 @@ rotateg (t1, w->n, ps.units_bit, &gwdata.gdata);
 	iters = 0;
 	while (ps.counter < final_counter) {
 		gwnum	x;			/* Pointer to number to square */
-		unsigned long *units_bit;	/* Pointer to units_bit to update */
+		unsigned long *units_bit = &ps.units_bit;	/* Pointer to units_bit to update */
 		int	saving, saving_highly_reliable, sending_residue, interim_residue, interim_file;
 		int	actual_frequency;
 
@@ -13414,7 +13429,7 @@ OutputStr (thread_num, "Iteration failed.\n");
 /* Write a save file every INTERIM_FILES iterations. */
 
 		if (interim_file) {
-			char	interimfile[32];
+			char	interimfile[80];	/* tempFileName (<= 49 chars) + "." + %03ld (<= 20 chars) + null */
 			writeSaveFileState state;
 			sprintf (interimfile, "%s.%03ld", filename, ps.counter / INTERIM_FILES);
 			writeSaveFileStateInit (&state, interimfile, 0);
@@ -13589,7 +13604,7 @@ pushg(&gwdata.gdata, 2);}
 			strcpy (pkt.proof_hash, proof_hash);
 		}
 		pkt.done = TRUE;
-		strcpy (pkt.JSONmessage, JSONbuf);
+		JSONcopyToPacket (pkt.JSONmessage, sizeof (pkt.JSONmessage), JSONbuf);
 		spoolMessage (PRIMENET_ASSIGNMENT_RESULT, &pkt);
 	}
 

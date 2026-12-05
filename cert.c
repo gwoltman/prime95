@@ -233,12 +233,13 @@ int cert (
 	unsigned long restart_error_count = 0;	/* On a restart, use this error count rather than the one from a save file */
 	readSaveFileState read_save_file_state; /* Manage savefile names during reading */
 	writeSaveFileState write_save_file_state; /* Manage savefile names during writing */
-	char	filename[32];
+	char	filename[SAVE_FILENAME_SIZE];
 	char	buf[1000], JSONbuf[4000], fft_desc[200];
 	double	allowable_maxerr, output_adjustment, title_adjustment;
 	char	string_rep[80];
 	int	error_count_messages;
 	hash256_t hash;
+	(void) pass;			/* Unused, but part of the primeContinue interface */
 
 /* We only expect certifications on Mersenne numbers from the primenet server */
 
@@ -575,7 +576,7 @@ begin:	memset (&cs, 0, sizeof (cs));
 
 			gwstartnextfft (&cs.gwdata,
 					!saving && !maxerr_recovery_mode && cs.counter != cs.next_mul_counter-1 &&
-					cs.counter != cs.end_counter-1 && cs.counter != w->cert_squarings-1);
+					cs.counter != cs.end_counter-1 && cs.counter != (unsigned long) w->cert_squarings - 1);
 			gwsetnormroutine (&cs.gwdata, 0, echk, 0);
 
 /* Square carefully during an error recovery.  This will protect us from roundoff errors up to (1.0 - 0.40625). */
@@ -966,7 +967,7 @@ begin:	memset (&cs, 0, sizeof (cs));
 		pkt.shift_count = cs.units_bit;
 		pkt.fftlen = gwfftlen (&cs.gwdata);
 		pkt.done = TRUE;
-		strcpy (pkt.JSONmessage, JSONbuf);
+		JSONcopyToPacket (pkt.JSONmessage, sizeof (pkt.JSONmessage), JSONbuf);
 		spoolMessage (PRIMENET_ASSIGNMENT_RESULT, &pkt);
 	}
 

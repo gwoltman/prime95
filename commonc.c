@@ -1265,7 +1265,7 @@ void ini_error_handler (
 	const char *line_text)
 {
 	char	buf[1200];
-	sprintf (buf, "File %s, line number %d is not valid: %s\n", filename, line_number, line_text);
+	snprintf (buf, sizeof (buf), "File %s, line number %d is not valid: %s\n", filename, line_number, line_text);
 	OutputSomewhere (MAIN_THREAD_NUM, buf);
 }
 
@@ -1394,7 +1394,7 @@ void nameAndReadIniFiles (
 				if (line[0] == 0) continue;
 				// Locate section headers
 				if (line[0] == '[') {
-					snprintf (section, sizeof (section), "%s", line+1);
+					truncated_strcpy (section, sizeof (section), line+1);
 					if (strchr (section, ']') != NULL) *strchr (section, ']') = 0;
 					continue;
 				}
@@ -1875,10 +1875,10 @@ int readIniFiles (void)
 	night_memory = IniGetInt (INI_FILE, "NightMemory", 0);
 	if (day_memory || night_memory) {
 		int	day_start_time, day_end_time;
-		day_memory = (day_memory < 0) ? physical_memory () + day_memory : day_memory;
+		day_memory = (day_memory < 0) ? (int) physical_memory () + day_memory : day_memory;
 		if (day_memory < 8) day_memory = 8;
 		if ((unsigned long) day_memory > physical_memory () - 8) day_memory = physical_memory () - 8;
-		night_memory = (night_memory < 0) ? physical_memory () + night_memory : night_memory;
+		night_memory = (night_memory < 0) ? (int) physical_memory () + night_memory : night_memory;
 		if (night_memory < 8) night_memory = 8;
 		if ((unsigned long) night_memory > physical_memory () - 8) night_memory = physical_memory () - 8;
 		day_start_time = IniGetInt (INI_FILE, "DayStartTime", 450);
@@ -2256,6 +2256,7 @@ int PTOHasOptionChanged (
 
 void timestamp (
 	char	*buf,
+	size_t	bufsize,
 	int	type)		// 0=screen, 1=logfile
 {
 	char	user_defined_fmt[100];
@@ -2285,10 +2286,11 @@ void timestamp (
 		fmtstr = user_defined_fmt;
 	}
 
-	/* Format local time or UTC time */
+	/* Format local time or UTC time.  A user-defined format can expand past bufsize, in which case */
+	/* strftime returns 0 and leaves the buffer contents undefined (possibly unterminated). */
 	time (&this_time);
-	if (utc) strftime (buf, 80, fmtstr, gmtime (&this_time));
-	else strftime (buf, 80, fmtstr, localtime (&this_time));
+	if (utc) { if (strftime (buf, bufsize, fmtstr, gmtime (&this_time)) == 0) *buf = 0; }
+	else { if (strftime (buf, bufsize, fmtstr, localtime (&this_time)) == 0) *buf = 0; }
 }
 
 /* Intercept output to the screen for optional logging to a file */
@@ -2404,9 +2406,9 @@ void OutputStr (
 /* Format a timestamp.  Prefix every line in the input buffer with the timestamp. */
 
 	if (TIMESTAMPING) {
-		char	tmpbuf[200], fmtbuf[202];
+		char	tmpbuf[200], fmtbuf[203];	/* "[" + tmpbuf + "] " */
 
-		timestamp (tmpbuf, 0);
+		timestamp (tmpbuf, sizeof (tmpbuf), 0);
 		sprintf (fmtbuf, "[%s] ", tmpbuf);
 
 /* Output the prefix for every line in the buffer */ 
@@ -2421,7 +2423,7 @@ void OutputStr (
 			while (buf != eol) {
 				int	len;
 				len = (int) (eol - buf);
-				if (len >= sizeof (tmpbuf)) len = sizeof (tmpbuf) - 1;
+				if (len >= (int) sizeof (tmpbuf)) len = sizeof (tmpbuf) - 1;
 				memcpy (tmpbuf, buf, len);
 				tmpbuf[len] = 0;
 				OutputStrInternal (thread_num, tmpbuf);
@@ -2518,6 +2520,23 @@ void JSONaddUserComputerAID (
 	if (w != NULL && w->morejsoninfo != NULL) strcat (JSONbuf, w->morejsoninfo);
 }
 
+/* Copy a JSON result into a server packet's JSONmessage field.  JSONbuf (4000 bytes, e.g. with a long known-factors list) */
+/* can be longer than the field.  Truncated JSON would be garbage to the server, so leave the field empty instead; the packet */
+/* then carries the plain-text result message, as the server accepts from older clients.  The full JSON is in results.json.txt. */
+
+void JSONcopyToPacket (
+	char	*dest,
+	size_t	destsize,
+	const char *JSONbuf)
+{
+	if (strlen (JSONbuf) < destsize)
+		strcpy (dest, JSONbuf);
+	else {
+		dest[0] = 0;
+		LogMsg ("JSON result too long for the server message, sending the text result only.\n");
+	}
+}
+
 /****************************************************************************/
 /*               Routines to process worktodo.txt files                     */
 /****************************************************************************/
@@ -2591,7 +2610,7 @@ void pct_complete_from_savefile (
 {
 	int	fd, res;
 	uint32_t version;
-	char	filename[32];
+	char	filename[SAVE_FILENAME_SIZE];
 
 /* Generate the save file name */
 
@@ -2717,7 +2736,7 @@ int addToWorkUnitArray (
 	struct work_unit *w,	/* Work unit to add to array */
 	int	add_point)	/* Three possible insertion points */
 {
-	struct work_unit *insertion_point;
+	struct work_unit *insertion_point = NULL;	/* Insert at the head if add_point is not one of the cases below */
 
 /* When there are more worker sections than workers (as can happen when the user shrinks the */
 /* number of worker windows), redistribute lines from those worker sections to the active sections. */
@@ -3558,7 +3577,7 @@ int writeWorkToDoFile (
 
 	    for (w = WORK_UNITS[tnum].first; w != NULL; w = w->next) {
 		char	idbuf[100];
-		char	buf[4096];
+		char	*buf;
 
 /* Do not output deleted lines */
 
@@ -3569,6 +3588,20 @@ int writeWorkToDoFile (
 		if (w == WORK_UNITS[tnum].first &&
 		    w->work_type == WORK_NONE &&
 		    w->comment[0] == '[') continue;
+
+/* Allocate a line buffer.  Comments, known factors, and GMP-ECM file names are copied from worktodo.txt and can be */
+/* as long as a worktodo.txt line.  Everything else in a line is under 1024 characters (the largest is "Pminus1=", */
+/* idbuf (< 100), %.0f of k (<= 310), b/n/c/B1/B2/B2_start (6 x 21), %.0f of a float sieve_depth (<= 41), quotes and newline). */
+
+		buf = (char *) malloc (1024 + (w->comment != NULL ? strlen (w->comment) : 0) +
+				       (w->known_factors != NULL ? strlen (w->known_factors) : 0) +
+				       (w->gmp_ecm_file != NULL ? strlen (w->gmp_ecm_file) : 0));
+		if (buf == NULL) {
+			_close (fd);
+			gwmutex_unlock (&WORKTODO_MUTEX);
+			return (OutOfMemory (MAIN_THREAD_NUM));
+		}
+		buf[0] = 0;
 
 /* Format the optional assignment id */
 
@@ -3683,11 +3716,13 @@ int writeWorkToDoFile (
 		strcat (buf, "\n");
 		len = (unsigned int) strlen (buf);
 		if (_write (fd, buf, len) != len) {
+			free (buf);
 write_error:		OutputBoth (MAIN_THREAD_NUM, "Error writing worktodo.txt file\n");
 			_close (fd);
 			gwmutex_unlock (&WORKTODO_MUTEX);
 			return (STOP_FILE_IO_ERROR);
 		}
+		free (buf);
 		last_line_was_blank = (len == 1);
 	    }
 	}
@@ -3841,6 +3876,7 @@ int updateWorkToDoLine (
 	int	tnum,		/* Worker to process this work unit */
 	struct work_unit *w)	/* Type of work */
 {
+	(void) tnum, (void) w;	/* Unused, but part of the work unit interface */
 
 /* Set flag indicating worktodo needs writing */
 
@@ -4365,7 +4401,7 @@ void adjust_rolling_average (void)
 /* Make sure hash codes match.  This protects us against making incorrect */
 /* rolling average adjustments when user manually edits worktodo.txt. */
 
-	if (hash != IniSectionGetInt (INI_FILE, SEC_Internals, KEY_RollingHash, 0)) goto no_update;
+	if (hash != (unsigned long) IniSectionGetInt (INI_FILE, SEC_Internals, KEY_RollingHash, 0)) goto no_update;
 
 /* Now compute the rolling average for this time period.  For example, if */
 /* the time-to-complete decreased 5 hours over the last 6 hours of elapsed */
@@ -4436,7 +4472,7 @@ void invalidateNextRollingAverageUpdate (void)
 
 void tempFileName (
 	struct work_unit *w,
-	char	*buf)
+	char	*buf)		/* SAVE_FILENAME_SIZE bytes */
 {
 	char	c;
 	unsigned long p;
@@ -4475,7 +4511,7 @@ void tempFileName (
 /* file names are renamed. */
 
 	if (w->work_type == WORK_PFACTOR) {
-		char	v258_filename[32];
+		char	v258_filename[SAVE_FILENAME_SIZE];
 		sprintf (v258_filename, "p%s", buf+1);
 		rename (v258_filename, buf);
 	}
@@ -4486,12 +4522,12 @@ void tempFileName (
 /* are renamed. */
 
 	if (w->c == 1 && buf[0] == 'm') {
-		char	v258_filename[32];
+		char	v258_filename[SAVE_FILENAME_SIZE];
 		sprintf (v258_filename, "l%s", buf+1);
 		rename (v258_filename, buf);
 	}
 	if (w->c == 1 && buf[0] == 'e') {
-		char	v258_filename[32];
+		char	v258_filename[SAVE_FILENAME_SIZE];
 		sprintf (v258_filename, "d%s", buf+1);
 		rename (v258_filename, buf);
 	}
@@ -4503,7 +4539,7 @@ void tempFileName (
 /* upgrading problems, old save file names are renamed. */
 
 	if (w->k != 1.0 || labs(w->c) != 1) {
-		char	v258_filename[32];
+		char	v258_filename[SAVE_FILENAME_SIZE];
 		strcpy (v258_filename, buf);
 		buf[1] = 0;
 		if (w->k != 1.0) sprintf (buf+strlen(buf), "%g", fmod (w->k, 1000000.0));
@@ -4540,21 +4576,21 @@ int fileExists (
 /* Create a file name from an optional directory name and a file name.  The directory name */
 /* may or may not end in a slash. */
 
-void DirPlusFilename (
+int DirPlusFilename (			// Returns FALSE (dir unchanged) if the full pathname does not fit in dirsize bytes
 	char	*dir,				// Full pathname returned here
+	size_t	dirsize,			// Size of the dir buffer
 	const char *filename)
 {
-	if (dir[0]) {
-		char	slash = getDirectorySeparator ();
-		int	len = (int) strlen (dir);
+	size_t	len = strlen (dir);
+	int	add_slash = (len && dir[len-1] != getDirectorySeparator ());
 
-		// Append slash if not already there
-		if (dir[len-1] != slash) {
-			dir[len] = slash;
-			dir[len+1] = 0;
-		}
+	if (len + add_slash + strlen (filename) >= dirsize) return (FALSE);
+	if (add_slash) {			// Append slash if not already there
+		dir[len] = getDirectorySeparator ();
+		dir[len+1] = 0;
 	}
 	strcat (dir, filename);
+	return (TRUE);
 }
 
 /* Routines to read and write a byte array from and to a save file */
@@ -4568,7 +4604,7 @@ int read_array (
 	size_t	i;
 	unsigned char *ubuf;
 
-	if (__read (fd, buf, len) != len) return (FALSE);
+	if (__read (fd, buf, len) != (int64_t) len) return (FALSE);
 	ubuf = (unsigned char *) buf;
 	if (sum != NULL) for (i = 0; i < len; i++) *sum += (uint32_t) ubuf[i];
 	return (TRUE);
@@ -4584,7 +4620,7 @@ int write_array (
 	unsigned char *ubuf;
 
 	if (len == 0) return (TRUE);
-	if (__write (fd, buf, len) != len) return (FALSE);
+	if (__write (fd, buf, len) != (int64_t) len) return (FALSE);
 	ubuf = (unsigned char *) buf;
 	if (sum != NULL) for (i = 0; i < len; i++) *sum += (uint32_t) ubuf[i];
 	return (TRUE);
@@ -4604,7 +4640,7 @@ int read_giant (
 	if (len > (unsigned long) g->maxsize) return (FALSE);	/* Corrupt length, would overflow g */
 
 	bytes = len * sizeof (uint32_t);
-	if (_read (fd, g->n, bytes) != bytes) return (FALSE);
+	if (_read (fd, g->n, bytes) != (int64_t) bytes) return (FALSE);
 	if (len && g->n[len-1] == 0) return (FALSE);
 	g->sign = len;
 	*sum += (uint32_t) len;
@@ -4629,7 +4665,7 @@ int write_giant (
 		return (FALSE);
 	}
 	bytes = len * sizeof (uint32_t);
-	if (_write (fd, g->n, bytes) != bytes) {
+	if (_write (fd, g->n, bytes) != (int64_t) bytes) {
 		char	buf[200];
 		sprintf (buf, "In write_giant, unexpected write failure len = %lu\n", len);
 		OutputBoth (MAIN_THREAD_NUM, buf);
@@ -5026,27 +5062,29 @@ int write_footer (
 /* offline, then prepend other information. */
 
 void formatMsgForResultsFile (
-	char	*buf,		/* Msg to prepend to, 200 characters max */
+	char	*buf,		/* Msg to prepend to, 200 characters max (buf must hold at least 201 bytes) */
 	struct work_unit *w)
 {
 	char	newbuf[2000];
 
-/* Output a USERID/COMPID prefix for result messages */
+/* Output a USERID/COMPID prefix for result messages.  The input can be longer than newbuf (e.g. a found factor */
+/* with thousands of digits), so bound the copy -- the result is truncated to 200 characters below anyway. */
 
 	if (!USERID[0])
-		strcpy (newbuf, buf);
+		snprintf (newbuf, sizeof (newbuf), "%s", buf);
 	else if (!COMPID[0])
-		sprintf (newbuf, "UID: %s, %s", USERID, buf);
+		snprintf (newbuf, sizeof (newbuf), "UID: %s, %s", USERID, buf);
 	else
-		sprintf (newbuf, "UID: %s/%s, %s", USERID, COMPID, buf);
+		snprintf (newbuf, sizeof (newbuf), "UID: %s/%s, %s", USERID, COMPID, buf);
 
 /* Output the assignment ID too.  That alone should be enough info to */
 /* credit the correct userID.  However, we still output the user ID as it */
 /* is far more human friendly than an assignment ID. */
 
-	if (w->assignment_uid[0])
-		sprintf (newbuf + strlen (newbuf) - 1,
-			 ", AID: %s\n", w->assignment_uid);
+	if (w->assignment_uid[0] && newbuf[0]) {
+		size_t	len = strlen (newbuf) - 1;
+		snprintf (newbuf + len, sizeof (newbuf) - len, ", AID: %s\n", w->assignment_uid);
+	}
 
 /* Now truncate the message to 200 characters */
 
@@ -5095,7 +5133,7 @@ static	time_t	last_time[3] = {0};
 		if (write_interval && this_time - last_time[which_results_file] > (time_t) write_interval) {
 			char	tmpbuf[200], buf[203];
 			last_time[which_results_file] = this_time;
-			timestamp (tmpbuf, 1);
+			timestamp (tmpbuf, sizeof (tmpbuf), 1);
 			sprintf (buf, "[%s]\n", tmpbuf);
 			(void) _write (fd, buf, (int) strlen (buf));
 		}
@@ -5614,7 +5652,7 @@ static	time_t	last_time = 0;
 	if (this_time - last_time > 300) {
 		char	tmpbuf[50], buf[100];
 		last_time = this_time;
-		timestamp (tmpbuf, 1);
+		timestamp (tmpbuf, sizeof (tmpbuf), 1);
 		sprintf (buf, "[%s - ver %s]\n", tmpbuf, VERSION);
 		(void) _write (fd, buf, (unsigned int) strlen (buf));
 	}
@@ -5961,7 +5999,7 @@ int getProgramOptions (void)
 		}
 
 		if (pkt.dayMemory != -1) {
-			if (day_memory != pkt.dayMemory) {
+			if (day_memory != (unsigned int) pkt.dayMemory) {
 				day_memory = pkt.dayMemory;
 				mem_changed = TRUE;
 			}
@@ -5969,7 +6007,7 @@ int getProgramOptions (void)
 		}
 
 		if (pkt.nightMemory != -1) {
-			if (night_memory != pkt.nightMemory) {
+			if (night_memory != (unsigned int) pkt.nightMemory) {
 				night_memory = pkt.nightMemory;
 				mem_changed = TRUE;
 			}
@@ -5977,7 +6015,7 @@ int getProgramOptions (void)
 		}
 
 		if (pkt.dayStartTime != -1) {
-			if (day_start_time != pkt.dayStartTime) {
+			if (day_start_time != (unsigned int) pkt.dayStartTime) {
 				day_start_time = pkt.dayStartTime;
 				mem_changed = TRUE;
 			}
@@ -5985,7 +6023,7 @@ int getProgramOptions (void)
 		}
 
 		if (pkt.nightStartTime != -1) {
-			if (day_end_time != pkt.nightStartTime) {
+			if (day_end_time != (unsigned int) pkt.nightStartTime) {
 				day_end_time = pkt.nightStartTime;
 				mem_changed = TRUE;
 			}
@@ -6189,6 +6227,7 @@ static	int	send_message_retry_count = 0;
 	int	can_get_cert_work, can_get_small_cert_work = FALSE, sent_prp_result;
 	int	server_options_counter, retry_count;
 	char	buf[1000];
+	(void) arg;			/* Unused, but this is a thread entry point */
 
 /* If we got an obsolete client error code earlier, then do not attempt */
 /* any more communication with the server. */
@@ -7172,7 +7211,7 @@ void salvageCorruptSpoolFile (void)
 				if (! isprint (*in) && *in != '\n') continue;
 				*out++ = *in;
 				if (*in == '\n');
-				else if ((int) (out - pkt.message) < sizeof (pkt.message) - 1) continue;
+				else if ((int) (out - pkt.message) < (int) (sizeof (pkt.message) - 1)) continue;
 				else *out++ = '\n';
 				*out++ = 0;
 				if ((int) (out - pkt.message) > 20) {
@@ -7273,6 +7312,7 @@ void timed_events_scheduler (void *arg)
 	int	i;
 	time_t	wake_up_time;
 	int	there_are_active_events;
+	(void) arg;			/* Unused, but this is a thread entry point */
 
 /* Loop forever, sleeping until next event fires up */
 
@@ -7471,6 +7511,7 @@ void proofUploader (void *arg)
 {
 	char	proof_files[50][512];		// We can send up to 50 proof files
 	int	i, minutes_to_wait, minutes_to_start, num_proof_files;
+	(void) arg;				/* Unused, but this is a thread entry point */
 
 /* Loop forever, waking up once an hour */
 
