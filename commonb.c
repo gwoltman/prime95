@@ -37,6 +37,7 @@ static const char READFILEERR[] = "Error reading intermediate file: %s\n";
 static const char WRITEFILEERR[] = "Error writing intermediate file: %s\n";
 static const char ALTSAVE_MSG[] = "Trying backup intermediate file: %s\n";
 const char ALLSAVEBAD_MSG[] = "All intermediate files bad.  Temporarily abandoning work unit.\n";
+static const char SPOOLFAILMSG[] = "Unable to save the result for the PrimeNet server.  Keeping this work unit and its save files.\n";
 
 /* PauseWhileRunning globals */
 
@@ -4023,6 +4024,45 @@ void unlinkSaveFiles (
 	_unlink (state->base_filename);
 }
 
+/* Once a PRP result is in the spool file, the test writes its assignment ID to a small ".reported" file and deletes the file again after the */
+/* worktodo line is gone.  If the program dies in between, the next start of that worktodo line sees the file and deletes the work unit */
+/* rather than running the whole test again. */
+
+static int writeReportedFile (		/* Returns TRUE if the .reported file was written */
+	const char *filename,		/* Name of the .reported file */
+	struct work_unit *w)		/* Work unit whose result is in the spool file */
+{
+	int	fd, len;
+
+	if (!w->assignment_uid[0]) return (FALSE);
+	fd = _open (filename, _O_BINARY | _O_WRONLY | _O_TRUNC | _O_CREAT, CREATE_FILE_ACCESS);
+	if (fd < 0) return (FALSE);
+	len = (int) strlen (w->assignment_uid);
+	if (_write (fd, w->assignment_uid, len) != len) {
+		_close (fd);
+		_unlink (filename);
+		return (FALSE);
+	}
+	_close (fd);
+	return (TRUE);
+}
+
+static int isReported (		/* Returns TRUE if the .reported file names this work unit's assignment */
+	const char *filename,		/* Name of the .reported file */
+	struct work_unit *w)		/* Work unit about to be tested */
+{
+	int	fd, len;
+	char	aid[sizeof (w->assignment_uid)];
+
+	fd = _open (filename, _O_BINARY | _O_RDONLY);
+	if (fd < 0) return (FALSE);
+	len = _read (fd, aid, sizeof (aid));
+	_close (fd);
+	if (w->assignment_uid[0] && len == (int) strlen (w->assignment_uid) && memcmp (aid, w->assignment_uid, len) == 0) return (TRUE);
+	_unlink (filename);			// Left over from an earlier assignment of the same number
+	return (FALSE);
+}
+
 /************************/
 /* Trial Factoring code */
 /************************/
@@ -7331,7 +7371,16 @@ begin:	gwinit (&lldata.gwdata);
 		pkt.fftlen = gwfftlen (&lldata.gwdata);
 		pkt.done = TRUE;
 		strcpy (pkt.JSONmessage, JSONbuf);
-		spoolMessage (PRIMENET_ASSIGNMENT_RESULT, &pkt);
+		// If the result cannot be saved for the server (most likely the disk is full), keep the work unit and its save files and try again
+		// every five minutes.  If the program is stopped first, the test resumes from its last save file.
+		while (!spoolMessage (PRIMENET_ASSIGNMENT_RESULT, &pkt)) {
+			OutputBoth (thread_num, SPOOLFAILMSG);
+			stop_reason = SleepFive (thread_num);
+			if (stop_reason) {
+				lucasDone (&lldata);
+				return (stop_reason);
+			}
+		}
 	}
 
 /* Delete the continuation files - assuming the results file write was successful. */
@@ -11958,7 +12007,8 @@ int prp (
 	double	best_iteration_time;
 	readSaveFileState read_save_file_state; /* Manage savefile names during reading */
 	writeSaveFileState write_save_file_state; /* Manage savefile names during writing */
-	char	filename[32];
+	char	filename[32], reported_filename[48];
+	int	reported;
 	char	buf[1000], JSONbuf[4000], fft_desc[200];
 	unsigned long last_counter = 0xFFFFFFFF;/* Iteration of last error */
 	int	maxerr_recovery_mode = 0;	/* Big roundoff err rerun */
@@ -12203,6 +12253,20 @@ int prp (
 
 	tempFileName (w, filename);
 	writeSaveFileStateInit (&write_save_file_state, filename, NUM_JACOBI_BACKUP_FILES);
+
+/* If the program died after this test's result was saved in the spool file but before the worktodo line was deleted, finish the clean-up */
+/* rather than run the whole test again. */
+
+	sprintf (reported_filename, "%s.reported", filename);
+	if (isReported (reported_filename, w)) {
+		gw_as_string (string_rep, w->k, w->b, w->n, w->c);
+		sprintf (buf, "The result of the PRP test of %s was already saved.  Deleting the work unit.\n", string_rep);
+		OutputStr (thread_num, buf);
+		unlinkSaveFiles (&write_save_file_state);
+		deleteWorkToDoLine (thread_num, w, FALSE);
+		if (writeWorkToDoFile (TRUE) == 0) _unlink (reported_filename);
+		return (STOP_WORK_UNIT_COMPLETE);
+	}
 
 /* Null gwnums and giants in case they get freed */
 
@@ -13590,8 +13654,18 @@ pushg(&gwdata.gdata, 2);}
 		}
 		pkt.done = TRUE;
 		strcpy (pkt.JSONmessage, JSONbuf);
-		spoolMessage (PRIMENET_ASSIGNMENT_RESULT, &pkt);
+		// If the result cannot be saved for the server (most likely the disk is full), keep the work unit and its save files and try again
+		// every five minutes.  If the program is stopped first, the test resumes from its last save file.
+		while (!spoolMessage (PRIMENET_ASSIGNMENT_RESULT, &pkt)) {
+			OutputBoth (thread_num, SPOOLFAILMSG);
+			stop_reason = SleepFive (thread_num);
+			if (stop_reason) goto exit;
+		}
 	}
+
+/* Until the worktodo line is deleted, leave a file saying that the result is in the spool file (see the start of this routine) */
+
+	reported = writeReportedFile (reported_filename, w);
 
 /* Delete the continuation files. */
 
@@ -13601,6 +13675,12 @@ pushg(&gwdata.gdata, 2);}
 
 	if (ps.isProbablePrime && w->next != NULL && w->k == w->next->k && w->b == w->next->b && w->n == w->next->n && w->c == w->next->c)
 		deleteWorkToDoLine (thread_num, w->next, FALSE);
+
+/* Delete the worktodo line here rather than in our caller.  If there is a .reported file, write worktodo.txt now even if WellBehavedWork */
+/* is set, so that the .reported file is deleted only once the line is gone from the file. */
+
+	deleteWorkToDoLine (thread_num, w, FALSE);
+	if (reported && writeWorkToDoFile (TRUE) == 0) _unlink (reported_filename);
 
 /* Output good news to the screen in an infinite loop */
 
