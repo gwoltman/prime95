@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <ctype.h>
+#include <limits.h>
 #include <math.h>
 #include <memory.h>
 #include <string.h>
@@ -2175,6 +2176,10 @@ int gwsetup (
 
 	if (k < 1.0) return (GWERROR_K_TOO_SMALL);
 	if (k > 9007199254740991.0) return (GWERROR_K_TOO_LARGE);
+#if ULONG_MAX > 0xFFFFFFFFUL
+	/* gwnum supports 32-bit b, n and c, the size of a long under MSVC.  Where long is 64 bits, reject anything larger. */
+	if (b > 0xFFFFFFFFUL || n > 0xFFFFFFFFUL || c > 0x7FFFFFFFL || c < -0x7FFFFFFFL - 1) return (GWERROR_TOO_LARGE);
+#endif
 	if (gwdata->minimum_fftlen == 0) {
 		if (gwdata->cpu_flags & CPU_AVX512F) {
 			if (log2(b) * (double) n > MAX_PRIME_AVX512) return (GWERROR_TOO_LARGE);
@@ -8294,7 +8299,8 @@ void gwfft_description (
 		strcat (buf, " using large pages");
 }
 
-/* Return a string representation of a k/b/n/c combination */
+/* Return a string representation of a k/b/n/c combination.  Callers may pass a k that gwsetup will reject (e.g. straight from */
+/* worktodo.txt), and "%.0f" of a huge double is over 300 digits, so k values of 1e16 or more are printed with "%.10g". */
 
 void gw_as_string (
 	char	*buf,		/* Buffer to return string in */
@@ -8304,9 +8310,9 @@ void gw_as_string (
 	signed long c)		/* C in K*B^N+C */
 {
 	if (n == 0)
-		sprintf (buf, "%.0f", k + c);
+		sprintf (buf, fabs (k + c) < 1.0e16 ? "%.0f" : "%.10g", k + c);
 	else if (k != 1.0)
-		sprintf (buf, "%.0f*%lu^%lu%c%lu", k, b, n, c < 0 ? '-' : '+', (unsigned long) labs (c));
+		sprintf (buf, fabs (k) < 1.0e16 ? "%.0f*%lu^%lu%c%lu" : "%.10g*%lu^%lu%c%lu", k, b, n, c < 0 ? '-' : '+', (unsigned long) labs (c));
 	else if (b == 2 && c == -1)
 		sprintf (buf, "M%lu", n);
 	else {
