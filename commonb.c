@@ -3624,40 +3624,86 @@ check_stop_code:
 /* Common save file code */
 /*************************/
 
-/* Internal routine to atomicly test for a unique file name.  If it is unique it is added to the list of save file names in use. */
+/* Save file names each worker has reserved.  A worker keeps a name until the work unit using it completes, not just until it */
+/* picks another name.  Otherwise a worker that moves on to another number (for example because it is not allowed to use lots */
+/* of memory right now) lets a second worker on the same number resume its save file, and later has to start over under a */
+/* new name itself. */
+
+#define MAX_RESERVED_FILENAMES	16
+static	int	USED_FILENAMES_MUTEX_INITIALIZED = FALSE;
+static	gwmutex	USED_FILENAMES_MUTEX;
+static	char	USED_FILENAMES[MAX_NUM_WORKERS][MAX_RESERVED_FILENAMES][32];
+static	int	USED_FILENAMES_NEXT[MAX_NUM_WORKERS];
+
+static void initUsedFileNames (void)
+{
+	int	i, j;
+
+	if (USED_FILENAMES_MUTEX_INITIALIZED) return;
+	USED_FILENAMES_MUTEX_INITIALIZED = 1;
+	gwmutex_init (&USED_FILENAMES_MUTEX);
+	for (i = 0; i < MAX_NUM_WORKERS; i++) {
+		for (j = 0; j < MAX_RESERVED_FILENAMES; j++) USED_FILENAMES[i][j][0] = 0;
+		USED_FILENAMES_NEXT[i] = 0;
+	}
+}
+
+/* Internal routine to atomicly test for a unique file name.  If it is unique it is added to the list of save file names reserved by this worker. */
 
 int testUniqueFileName (
 	int	thread_num,
 	char	*filename)
 {
-static	int	USED_FILENAMES_MUTEX_INITIALIZED = FALSE;
-static	gwmutex	USED_FILENAMES_MUTEX;
-static	char	USED_FILENAMES[MAX_NUM_WORKERS][32];
-	int	i;
+	int	i, j;
 
 /* Initialize the lock and used file array */
 
-	if (!USED_FILENAMES_MUTEX_INITIALIZED) {
-		USED_FILENAMES_MUTEX_INITIALIZED = 1;
-		gwmutex_init (&USED_FILENAMES_MUTEX);
-		for (i = 0; i < MAX_NUM_WORKERS; i++) USED_FILENAMES[i][0] = 0;
-	}
+	initUsedFileNames ();
 
-/* Scan array to see if the save file name is in use by another worker. */
+/* Scan array to see if the save file name is reserved by another worker. */
 
 	gwmutex_lock (&USED_FILENAMES_MUTEX);
 	for (i = 0; i < MAX_NUM_WORKERS; i++) {
-		if (i != thread_num && strcmp (filename, USED_FILENAMES[i]) == 0) {
-			gwmutex_unlock (&USED_FILENAMES_MUTEX);
-			return (FALSE);
+		if (i == thread_num) continue;
+		for (j = 0; j < MAX_RESERVED_FILENAMES; j++) {
+			if (strcmp (filename, USED_FILENAMES[i][j]) == 0) {
+				gwmutex_unlock (&USED_FILENAMES_MUTEX);
+				return (FALSE);
+			}
 		}
 	}
 
-/* File name not in use, add the name to the array. */
+/* File name not reserved by another worker.  Add it to this worker's reservations unless it is already there.  If all the slots */
+/* are full, reuse the oldest one. */
 
-	strcpy (USED_FILENAMES[thread_num], filename);
+	for (j = 0; j < MAX_RESERVED_FILENAMES; j++)
+		if (strcmp (filename, USED_FILENAMES[thread_num][j]) == 0) break;
+	if (j == MAX_RESERVED_FILENAMES) {
+		for (j = 0; j < MAX_RESERVED_FILENAMES; j++)
+			if (USED_FILENAMES[thread_num][j][0] == 0) break;
+		if (j == MAX_RESERVED_FILENAMES) {
+			j = USED_FILENAMES_NEXT[thread_num];
+			USED_FILENAMES_NEXT[thread_num] = (j + 1) % MAX_RESERVED_FILENAMES;
+		}
+		strcpy (USED_FILENAMES[thread_num][j], filename);
+	}
 	gwmutex_unlock (&USED_FILENAMES_MUTEX);
 	return (TRUE);
+}
+
+/* Release a save file name reserved by uniquifySaveFile.  Called when the work unit using it completes. */
+
+void releaseSaveFileName (
+	int	thread_num,
+	char	*filename)
+{
+	int	j;
+
+	initUsedFileNames ();
+	gwmutex_lock (&USED_FILENAMES_MUTEX);
+	for (j = 0; j < MAX_RESERVED_FILENAMES; j++)
+		if (strcmp (filename, USED_FILENAMES[thread_num][j]) == 0) USED_FILENAMES[thread_num][j][0] = 0;
+	gwmutex_unlock (&USED_FILENAMES_MUTEX);
 }
 
 /* Multiple workers can do ECM on the same number.  This causes problems */

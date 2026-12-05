@@ -165,6 +165,7 @@ typedef struct write_save_file_state {
 } writeSaveFileState;
 
 void uniquifySaveFile (int thread_num, char *filename);
+void releaseSaveFileName (int thread_num, char *filename);
 void writeSaveFileStateInit (writeSaveFileState *state, char *filename, int num_special_save_files);
 int openWriteSaveFile (writeSaveFileState *state);
 void closeWriteSaveFile (writeSaveFileState *state, int fd);
