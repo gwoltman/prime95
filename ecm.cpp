@@ -164,6 +164,17 @@ int16_t *relp_set_selection (int L) {
 	return relp_set_easy20;
 }
 
+/* Copy one of the relp_sets above into a handle's 32-entry relp_sets array.  The tables above are shorter than 32 entries, */
+/* so copy only the entries the table has and zero the rest. */
+
+void copy_relp_sets (
+	int16_t	*dest,			/* A handle's 32-entry relp_sets array */
+	int16_t	*src)			/* A relp_set returned by relp_set_selection */
+{
+	memset (dest, 0, 32 * sizeof (int16_t));
+	memcpy (dest, src, (3 + src[0] + src[1] + src[2]) * sizeof (int16_t));
+}
+
 /* Return the maximum relp_set from the array of relp_sets */
 
 int16_t get_max_relp_set (
@@ -217,7 +228,7 @@ using relp_set_data_map = std::map<int16_t,relp_set_data,relpclasscomp>;
 class Dmultiple_data {
 public:
 	// Constructor
-	Dmultiple_data (int16_t rlub, uint64_t dlub) {val.x = NULL; val.z = NULL; relp_last_used_by = rlub; Dmult_last_used_by = dlub; base = addin = diff = 0; }
+	Dmultiple_data (int16_t rlub, uint64_t dlub) {gwdata = NULL; do_not_free_val = FALSE; val.x = NULL; val.z = NULL; relp_last_used_by = rlub; Dmult_last_used_by = dlub; base = addin = diff = 0; }
 	// Destructor
 	~Dmultiple_data () { if (!do_not_free_val) { gwfree (gwdata, val.x); gwfree (gwdata, val.z); } }
 	// Set val buffers
@@ -699,6 +710,28 @@ int map_polyD_to_index (int D)
 
 // Return minimum number of relprimes for a D (same as number of relative primes less than D/2)
 #define map_D_to_numrels(D)	D_data[map_D_to_index(D)].numrels
+
+// Validate prime pairing values read from a save file.  They size and index the stage 2 arrays.  D must be in the D_data table.
+// relp_sets holds three counts followed by that many relp sets.  The totrels relps fill all permanent relp sets but the last,
+// which can be partial (see process_relp_sets).
+bool pairing_save_values_ok (
+	int	D,
+	int	totrels,
+	int	relp,
+	int16_t *relp_sets,
+	uint64_t Dsection,
+	uint64_t numDsections)
+{
+	int	i, numrels;
+	for (i = 0; i < (int) NUM_D; i++) if (D_data[i].D == D) break;
+	if (i == (int) NUM_D) return (FALSE);
+	numrels = D_data[i].numrels;
+	if (relp_sets[0] < 1 || relp_sets[1] < 0 || relp_sets[2] < 0 || 3 + relp_sets[0] + relp_sets[1] + relp_sets[2] > 32) return (FALSE);
+	if (totrels <= (relp_sets[0] - 1) * numrels || totrels > relp_sets[0] * numrels) return (FALSE);
+	if (relp < -1 || relp >= totrels) return (FALSE);
+	if (Dsection >= numDsections) return (FALSE);		// Stage 2 only saves while D sections remain
+	return (TRUE);
+}
 // Return first_missing_prime for a poly D
 #define map_polyD_to_first_missing_prime(D)	poly_D_data[map_polyD_to_index(D)].first_missing_prime
 
@@ -4794,7 +4827,7 @@ bool NAF_dictionary_init (
 	// Allocate the dictionary and gwnums
 	ecmdata->NAF_dictionary = (struct ed *) malloc (ecmdata->NAF_dictionary_size * sizeof (struct ed));
 	if (ecmdata->NAF_dictionary == NULL) return (FALSE);
-	ecmdata->NAF_gwnums = gwalloc_array (&ecmdata->gwdata, 3 * ecmdata->NAF_dictionary_size);
+	ecmdata->NAF_gwnums = gwalloc_array (&ecmdata->gwdata, 3 * (uint64_t) ecmdata->NAF_dictionary_size);
 	if (ecmdata->NAF_gwnums == NULL) return (FALSE);
 	memset (ecmdata->NAF_dictionary, 0, ecmdata->NAF_dictionary_size * sizeof (struct ed));
 	gwnum	*next_available_gwnum = ecmdata->NAF_gwnums;
@@ -6456,7 +6489,7 @@ double ecm_stage2_impl (
 		ecmdata->TWO_FFT_STAGE2 = cost_data.TWO_FFT_STAGE2;
 		ecmdata->E = cost_data.E;
 		ecmdata->totrels = (int) cost_data.c.totrels;
-		memcpy (ecmdata->relp_sets, cost_data.c.relp_sets, sizeof (ecmdata->relp_sets));
+		copy_relp_sets (ecmdata->relp_sets, cost_data.c.relp_sets);
 		ecmdata->max_pairmap_Dsections = cost_data.c.max_pairmap_Dsections;
 		if (ecmdata->state < ECM_STATE_STAGE2 || ecmdata->last_relocatable > ecmdata->B2_start) ecmdata->last_relocatable = ecmdata->B2_start;
 	} else if (ecmdata->stage2_type == ECM_STAGE2_POLYMULT) {
@@ -6656,6 +6689,8 @@ int ecm_old_restore (			/* For version 25 save files */
 	if (! read_uint64 (fd, &savefile_B, &sum)) goto readerr;
 	if (! read_uint64 (fd, &ecmdata->stage1_prime, &sum)) goto readerr;
 	if (! read_uint64 (fd, &unused64, &sum)) goto readerr;	// C_processed
+	ecmdata->sigma_type = 1;				// Old save files are always Suyama sigma, Montgomery stage 1
+	ecmdata->montg_stage1 = TRUE;
 
 /* Handle the should-never-happen case where we have a save file with a smaller bound #1 than the bound #1 we are presently working on. */
 /* Restart the curve (and curve counts) from scratch. */
@@ -6667,6 +6702,7 @@ int ecm_old_restore (			/* For version 25 save files */
 
 // Convert old state values into new state values.  Restart stage 2 for curves that were in the middle of stage 2. */
 
+	if (state != 0 && state != 1) goto readerr;
 	if (state == 0) {
 		ecmdata->state = ECM_STATE_STAGE1;
 		if (! alloc_xz (ecmdata, &ecmdata->xz)) goto readerr;
@@ -6698,6 +6734,9 @@ int ecm_old_restore (			/* For version 25 save files */
 /* An error occurred.  Cleanup and return FALSE. */
 
 readerr:
+	free_xz (ecmdata, &ecmdata->xz);
+	free (ecmdata->Qx_binary), ecmdata->Qx_binary = NULL;
+	free (ecmdata->gg_binary), ecmdata->gg_binary = NULL;
 	_close (fd);
 	return (FALSE);
 }
@@ -6709,6 +6748,7 @@ int ecm_restore (			/* For version 30.4 and later save files */
 	struct work_unit *w = ecmdata->w;
 	uint32_t version, sum = 0, filesum;
 	uint64_t savefile_B;
+	uint64_t entry_B = ecmdata->B, entry_C = ecmdata->C;	// Restored if this save file cannot be used
 
 /* Open the intermediate file */
 
@@ -6745,6 +6785,12 @@ int ecm_restore (			/* For version 30.4 and later save files */
 		if (! read_uint32 (fd, &tmp, &sum)) goto readerr;
 		ecmdata->montg_stage1 = tmp;
 	}
+	if (ecmdata->state > ECM_STATE_GCD) goto readerr;		// Unknown state
+
+/* Sigma types are 0 (Edwards), 1 (Montgomery), or 3 (GMP-ECM param3, where we only do stage 2) */
+
+	if (ecmdata->sigma_type != 0 && ecmdata->sigma_type != 1 && ecmdata->sigma_type != 3) goto readerr;
+	if (ecmdata->sigma_type == 3 && ecmdata->state <= ECM_STATE_STAGE1) goto readerr;
 
 /* Handle the case where we have a save file with a smaller bound #1 than the bound #1 we are presently working on. */
 /* Restart the curve (and curve counts) from scratch. */
@@ -6753,6 +6799,10 @@ int ecm_restore (			/* For version 30.4 and later save files */
 		OutputStr (ecmdata->thread_num, "ECM save file created with smaller B1 value.  Save file cannot be used.\n");
 		goto readerr;
 	}
+
+/* Bound #2 is never below bound #1 (stage 2 of a GMP-ECM resume file picks bound #2 later) */
+
+	if (w->gmp_ecm_file == NULL && ecmdata->C < savefile_B) goto readerr;
 
 /* Handle the case where we are doing stage 2 only, use the B1 value from the save file */
 
@@ -6773,14 +6823,21 @@ int ecm_restore (			/* For version 30.4 and later save files */
 	else if (ecmdata->state == ECM_STATE_STAGE1) {
 		if (ecmdata->montg_stage1) {
 			if (! read_uint64 (fd, &ecmdata->stage1_prime, &sum)) goto readerr;
+			if (ecmdata->stage1_prime > savefile_B) goto readerr;		// Stage 1 saves are made before passing bound #1
 			if (! alloc_xz (ecmdata, &ecmdata->xz)) goto readerr;
 			if (! read_gwnum (fd, &ecmdata->gwdata, ecmdata->xz.x, &sum)) goto readerr;
 			if (! read_gwnum (fd, &ecmdata->gwdata, ecmdata->xz.z, &sum)) goto readerr;
 		} else {
 			if (! read_uint64 (fd, &ecmdata->stage1_start_prime, &sum)) goto readerr;
+			if (ecmdata->stage1_start_prime > savefile_B) goto readerr;	// Stage 1 saves are made before passing bound #1
 			if (! read_uint32 (fd, &ecmdata->stage1_exp_buffer_size, &sum)) goto readerr;
 			if (! read_uint32 (fd, &ecmdata->stage1_bitnum, &sum)) goto readerr;
 			if (! read_uint32 (fd, &ecmdata->NAF_dictionary_size, &sum)) goto readerr;
+			// The exponent buffer is 1MB to 128MB in 1MB steps (see ECMStage1ExpBufferSize).  Dictionaries smaller than 7 crash.
+			// NAF_dictionary_init allocates 3 gwnums per dictionary entry using an int count.
+			if (ecmdata->stage1_exp_buffer_size < (1 << 20) || ecmdata->stage1_exp_buffer_size > (128 << 20) ||
+			    (ecmdata->stage1_exp_buffer_size & ((1 << 20) - 1))) goto readerr;
+			if (ecmdata->NAF_dictionary_size < 7 || ecmdata->NAF_dictionary_size > INT_MAX / 3) goto readerr;
 			if (! ed_alloc (ecmdata, &ecmdata->dict_start)) goto readerr;
 			if (! read_gwnum (fd, &ecmdata->gwdata, ecmdata->dict_start.x, &sum)) goto readerr;
 			if (! read_gwnum (fd, &ecmdata->gwdata, ecmdata->dict_start.y, &sum)) goto readerr;
@@ -6834,10 +6891,17 @@ int ecm_restore (			/* For version 30.4 and later save files */
 			if (! read_uint64 (fd, &ecmdata->max_pairmap_Dsections, &sum)) goto readerr;
 			if (! read_int32 (fd, &ecmdata->relp, &sum)) goto readerr;
 			if (! read_array (fd, (char *) ecmdata->relp_sets, 32 * sizeof (int16_t), &sum)) goto readerr;
+			if (! pairing_save_values_ok (ecmdata->D, ecmdata->totrels, ecmdata->relp, ecmdata->relp_sets, ecmdata->Dsection, ecmdata->numDsections)) goto readerr;
+			if (ecmdata->TWO_FFT_STAGE2 != 0 && ecmdata->TWO_FFT_STAGE2 != 1) goto readerr;
+			if (ecmdata->pool_type < POOL_3MULT || ecmdata->pool_type > POOL_N_SQUARED) goto readerr;
 			if (! read_uint64 (fd, &ecmdata->pairmap_size, &sum)) goto readerr;
-			ecmdata->pairmap = (uint8_t *) malloc ((size_t) ecmdata->pairmap_size);
-			if (ecmdata->pairmap == NULL) goto readerr;
-			if (! read_array (fd, (char *) ecmdata->pairmap, (size_t) ecmdata->pairmap_size, &sum)) goto readerr;
+			// An empty pairmap means stage 2 stopped while generating the next pairmap.  Leave pairmap NULL so that a new stage 2 plan is made.
+			ecmdata->pairmap = NULL;
+			if (ecmdata->pairmap_size) {
+				ecmdata->pairmap = (uint8_t *) malloc ((size_t) ecmdata->pairmap_size);
+				if (ecmdata->pairmap == NULL) goto readerr;
+				if (! read_array (fd, (char *) ecmdata->pairmap, (size_t) ecmdata->pairmap_size, &sum)) goto readerr;
+			}
 			ecmdata->pairmap_ptr = ecmdata->pairmap;
 			ecmdata->Qx_binary = allocgiant (((int) ecmdata->gwdata.bit_length >> 5) + 10);
 			if (ecmdata->Qx_binary == NULL) goto readerr;
@@ -6877,9 +6941,15 @@ int ecm_restore (			/* For version 30.4 and later save files */
 
 readerr:
 	free_xz (ecmdata, &ecmdata->xz);
+	ed_free (ecmdata, &ecmdata->dict_start);
+	ed_free (ecmdata, &ecmdata->e);
 	free (ecmdata->Qx_binary), ecmdata->Qx_binary = NULL;
 	free (ecmdata->Qz_binary), ecmdata->Qz_binary = NULL;
 	free (ecmdata->gg_binary), ecmdata->gg_binary = NULL;
+	free (ecmdata->pairmap), ecmdata->pairmap = NULL;
+	gwfree (&ecmdata->gwdata, ecmdata->gg), ecmdata->gg = NULL;
+	ecmdata->B = entry_B;
+	ecmdata->C = entry_C;
 	_close (fd);
 err:
 	return (FALSE);
@@ -9255,6 +9325,7 @@ if (w->n == 604) {
 	gwset_safety_margin (&ecmdata.gwdata, IniGetFloat (INI_FILE, "ExtraSafetyMargin", 0.0));
 	gwset_larger_fftlen_count (&ecmdata.gwdata, maxerr_restart_count < 3 ? maxerr_restart_count : 3);
 	gwset_minimum_fftlen (&ecmdata.gwdata, w->minimum_fftlen);
+	gwset_using_polymult (&ecmdata.gwdata);		// Stage 2 may use polymult with this gwdata if it keeps the stage 1 FFT length
 	gwset_use_spin_wait (&ecmdata.gwdata, IniGetInt (INI_FILE, "SpinWait", 0));
 	if (w->n) res = gwsetup (&ecmdata.gwdata, w->k, w->b, w->n, w->c);
 	else res = gwsetup_general_mod_giant (&ecmdata.gwdata, ecmdata.N);
@@ -9619,7 +9690,7 @@ restart1:
 			OutputStr (thread_num, buf);
 			ecm_stage1_memory_usage (thread_num, &ecmdata);
 			if (ecmdata.stage1_bitnum == 0) ed_swap (ecmdata.e, ecmdata.dict_start);
-			NAF_dictionary_init (&ecmdata, &NAF_index, &num_doublings);
+			if (! NAF_dictionary_init (&ecmdata, &NAF_index, &num_doublings)) goto oom;
 			if (ecmdata.factor != NULL) goto bingo;			// Highly unlikely that the modinv in dictionary init found a factor
 
 /* Init variables used in calculating percent complete. */
@@ -10788,6 +10859,7 @@ ecm_pairing:
 						    ecmdata.C_done, ecmdata.C, ecmdata.max_pairmap_Dsections, &ecmdata.pairmap, &ecmdata.pairmap_size);
 			if (stop_reason) {
 //GW:				is save possible here with no pairmap generated?
+				ecmdata.pairmap_ptr = ecmdata.pairmap;
 				ecm_save (&ecmdata);
 				goto exit;
 			}
@@ -12507,6 +12579,8 @@ typedef struct {
 	gwnum	*poly2;		/* Array of poly2 coefficients for helper routine to compute */
 	uint64_t remaining_poly2_size; /* Number of poly2 coefficients to compute */
 	gwnum	*points;	/* Array of evaluated points for helper routine to accumulate into gg for later GCD */
+	gwnum	*accumulators;	/* Each helper's product of evaluated points.  The main thread multiplies these into gg. */
+	int	threaded_phases; /* TRUE if poly #2 coefficients and gg accumulation are done one gwnum at a time using all threads */
 } pm1handle;
 
 /* Perform cleanup functions. */
@@ -12522,6 +12596,7 @@ void pm1_cleanup (
 	free (pm1data->gg_binary), pm1data->gg_binary = NULL;
 	free (pm1data->nQx), pm1data->nQx = NULL;
 	free (pm1data->pairmap), pm1data->pairmap = NULL;
+	free (pm1data->accumulators), pm1data->accumulators = NULL;
 	polymult_done (&pm1data->polydata);
 	gwdone (&pm1data->gwdata);
 	pm1data->x = NULL;
@@ -12780,6 +12855,7 @@ int pm1_old_restore (
 /* In stage 2, only B_done is useful.  We cannot continue an old stage 2. */
 /* When done, only B_done and C_done are meaningful. */
 
+	if (state > 3) goto readerr;			// Unknown state
 	if (state == 3) {				// PM1_STATE_STAGE0
 		pm1data->state = PM1_STATE_STAGE0;
 		pm1data->interim_B = B;
@@ -12834,6 +12910,8 @@ int pm1_old_restore (
 
 readerr:
 	_close (fd);
+	gwfree (&pm1data->gwdata, pm1data->x), pm1data->x = NULL;
+	gwfree (&pm1data->gwdata, pm1data->gg), pm1data->gg = NULL;
 	return (FALSE);
 }
 
@@ -12862,6 +12940,7 @@ int pm1_restore (			/* For version 30.4 and later save files */
 /* Read the first part of the save file */
 
 	if (! read_int (fd, &pm1data->state, &sum)) goto readerr;
+	if (pm1data->state < PM1_STATE_STAGE0 || pm1data->state > PM1_STATE_DONE) goto readerr;	// Unknown state
 
 /* Read state dependent data */
 
@@ -12923,10 +13002,16 @@ int pm1_restore (			/* For version 30.4 and later save files */
 			if (! read_uint64 (fd, &pm1data->max_pairmap_Dsections, &sum)) goto readerr;
 			if (! read_int (fd, &pm1data->relp, &sum)) goto readerr;
 			if (! read_array (fd, (char *) pm1data->relp_sets, 32 * sizeof (int16_t), &sum)) goto readerr;
+			if (! pairing_save_values_ok (pm1data->D, pm1data->totrels, pm1data->relp, pm1data->relp_sets, pm1data->Dsection, pm1data->numDsections)) goto readerr;
+			if (pm1data->numrels != map_D_to_numrels (pm1data->D)) goto readerr;
 			if (! read_uint64 (fd, &pm1data->pairmap_size, &sum)) goto readerr;
-			pm1data->pairmap = (uint8_t *) malloc ((size_t) pm1data->pairmap_size);
-			if (pm1data->pairmap == NULL) goto readerr;
-			if (! read_array (fd, (char *) pm1data->pairmap, (size_t) pm1data->pairmap_size, &sum)) goto readerr;
+			// An empty pairmap means stage 2 stopped while generating the next pairmap.  Leave pairmap NULL so that a new stage 2 plan is made.
+			pm1data->pairmap = NULL;
+			if (pm1data->pairmap_size) {
+				pm1data->pairmap = (uint8_t *) malloc ((size_t) pm1data->pairmap_size);
+				if (pm1data->pairmap == NULL) goto readerr;
+				if (! read_array (fd, (char *) pm1data->pairmap, (size_t) pm1data->pairmap_size, &sum)) goto readerr;
+			}
 			pm1data->pairmap_ptr = pm1data->pairmap;
 		} else {
 			if (version <= 7) {		// Version 30.8 did not write this field (a bug).  Compute it assuming stage 2 was no
@@ -12953,6 +13038,7 @@ int pm1_restore (			/* For version 30.4 and later save files */
 		int	have_x;
 		if (version == 4) have_x = TRUE;				// 30.4 save files
 		else if (! read_int (fd, &have_x, &sum)) goto readerr;		// 30.7 save files
+		if (! have_x && pm1data->state <= PM1_STATE_MIDSTAGE) goto readerr;	// Stage 1 and stage 2 init need x
 		if (have_x) {
 			pm1data->x_binary = allocgiant (((int) pm1data->gwdata.bit_length >> 5) + 10);
 			if (pm1data->x_binary == NULL) goto readerr;
@@ -13005,6 +13091,7 @@ readerr:
 	gwfree (&pm1data->gwdata, pm1data->x), pm1data->x = NULL;
 	free (pm1data->invx_binary), pm1data->invx_binary = NULL;
 	free (pm1data->gg_binary), pm1data->gg_binary = NULL;
+	free (pm1data->pairmap), pm1data->pairmap = NULL;
 err:
 	return (FALSE);
 }
@@ -13376,7 +13463,7 @@ int pm1_choose_B2 (
 				  uint64_t altB2 = altB1 + (uint64_t) (0.99 * (x.B2 - pm1data->B)); \
 				  x.compared_to_next_i = pm1prob (takeAwayBits, pm1data->w->sieve_depth, altB1,altB2) - cost_data.factor_probability; \
 				  x.compared_to_next_i = - fabs (x.compared_to_next_i); \
-				} else x.actual_i = x.i, x.compared_to_next_i = -100.0;
+				} else x.actual_i = x.i, x.compared_to_next_i = -100.0, x.D = 0, x.fac_pct = 0.0;
 
 // Return TRUE if x is better than y.
 // Each D value has its own breakeven point.  Significantly higher D values ought to be more efficient than lower D values.
@@ -13569,7 +13656,7 @@ double pm1_stage2_impl (
 	pm1data->stage2_type = cost_data.stage2_type;
 	if (pm1data->stage2_type == PM1_STAGE2_PAIRING) {
 		pm1data->totrels = cost_data.c.totrels;
-		memcpy (pm1data->relp_sets, cost_data.c.relp_sets, sizeof (pm1data->relp_sets));
+		copy_relp_sets (pm1data->relp_sets, cost_data.c.relp_sets);
 		pm1data->max_pairmap_Dsections = cost_data.c.max_pairmap_Dsections;
 	} else {
 		pm1data->poly1_size = cost_data.c.numrels;
@@ -13712,7 +13799,8 @@ void calc_exp2 (
 
 void pm1_helper (
 	int	helper_num,	// 0 = main thread, 1+ = helper thread num
-	gwhandle *gwdata,	// Single-threaded, thread-safe gwdata (probably cloned) to use
+	gwhandle *gwdata,	// Single-threaded, thread-safe gwdata (probably cloned) to use.  Or the main thread's multithreaded gwdata
+				// when the main thread does all the work (threaded_phases).
 	void	*info)
 {
 	pm1handle *pm1data = (pm1handle *) info;
@@ -13763,15 +13851,10 @@ void pm1_helper (
 			else gwmul3 (gwdata, pm1data->points[point], accumulator, accumulator, GWMUL_STARTNEXTFFT);
 		}
 
-		// Now apply the accumulator to gg
-		if (accumulator != NULL) {
-			gwfft (gwdata, accumulator, accumulator);
-			gwmutex_lock (&pm1data->polydata.poly_mutex);
-			gwmul3 (gwdata, accumulator, pm1data->gg, pm1data->gg, GWMUL_STARTNEXTFFT);
-//GW: (j == num_points-1 && (saving || stop_reason)) ? 0 : GWMUL_STARTNEXTFFT);
-//GW: re-check for saving/stop prior to last gg multiply?   
-			gwmutex_unlock (&pm1data->polydata.poly_mutex);
-		}
+		// Hand the accumulator to the main thread, which multiplies the accumulators into gg using all threads once the helpers
+		// are done.  Multiplying into gg here would mean single-threaded multiplies, one helper at a time under a mutex, while
+		// the other threads sit idle.
+		pm1data->accumulators[helper_num] = accumulator;
 	}
 }
 
@@ -13980,6 +14063,11 @@ restart:
 /* Handle stage 1 save files.  If the save file that had a higher B1 target then we can reduce the target B1 to the desired B1. */
 
 		if (pm1data.state == PM1_STATE_STAGE1) {
+			if (pm1data.B < pm1data.B_done) {
+				pm1data.B = pm1data.B_done;
+				sprintf (buf, "Ignoring suggested B1 value, using B1=%" PRIu64 " from the save file\n", pm1data.B);
+				OutputStr (thread_num, buf);
+			}
 			if (pm1data.interim_B > pm1data.B) pm1data.interim_B = pm1data.B;
 			goto restart1;
 		}
@@ -15118,6 +15206,7 @@ OutputStr (thread_num, buf); }
 						    pm1data.C_done, pm1data.C, pm1data.max_pairmap_Dsections, &pm1data.pairmap, &pm1data.pairmap_size);
 			if (stop_reason) {
 //GW:				is save possible here with no pairmap generated?
+				pm1data.pairmap_ptr = pm1data.pairmap;
 				pm1_save (&pm1data);
 				goto exit;
 			}
@@ -15193,12 +15282,21 @@ OutputStr (thread_num, buf); }
 	for (i = 0; i < pm1data.totrels; i++) gwfree (&pm1data.gwdata, pm1data.nQx[i]);
 	free (pm1data.nQx), pm1data.nQx = NULL;
 	free (pm1data.pairmap), pm1data.pairmap = NULL;
+	gwfree (&pm1data.gwdata, pm1data.V), pm1data.V = NULL;
+	gwfree (&pm1data.gwdata, pm1data.Vn), pm1data.Vn = NULL;
+	gwfree (&pm1data.gwdata, pm1data.Vn1), pm1data.Vn1 = NULL;
 
 /* Check for the rare cases where we need to do even more stage 2.  This happens when continuing a save file in the middle of stage 2 and */
 /* the save file's target bound #2 is smaller than our target bound #2. */
 
 	if (pm1data.C > pm1data.C_done) {
 		pm1data.state = PM1_STATE_MIDSTAGE;
+		// Stage 2 init expects gg in binary.  Converting it also keeps it safe from the gwdone calls made when costing other FFT lengths.
+		ASSERTG (pm1data.gg_binary == NULL);
+		pm1data.gg_binary = allocgiant (((int) pm1data.gwdata.bit_length >> 5) + 10);
+		if (pm1data.gg_binary == NULL) goto oom;
+		gwtogiant (&pm1data.gwdata, pm1data.gg, pm1data.gg_binary);
+		gwfree (&pm1data.gwdata, pm1data.gg), pm1data.gg = NULL;
 		goto more_C;
 	}
 
@@ -15361,6 +15459,13 @@ pm1_polymult:
 		pm1data.helper_count = pm1data.stage2_threads;
 //	} else
 //		pm1data.helper_count = 1;
+
+// Decide how to thread computing poly #2 coefficients and accumulating gg.  Allocate the array where helpers return their products of points.
+
+	pm1data.threaded_phases = IniGetInt (INI_FILE, "Stage2ThreadedPhases", 1);
+	free (pm1data.accumulators);
+	pm1data.accumulators = (gwnum *) malloc (pm1data.polydata.max_num_threads * sizeof (gwnum));
+	if (pm1data.accumulators == NULL) goto lowmem;
 
 // Increase safety margin for proper polymult operation
 
@@ -15635,9 +15740,14 @@ OutputStr (thread_num, buf); gw_clear_maxerr (&pm1data.gwdata);
 		pm1data.helper_work = PM1_COMPUTE_POLY2;				// Work type for helper to do
 		pm1data.poly2 = poly2;							// Array of poly2 coefficients
 
-		// If using polymult helper threads to accumulate the evaluated points, set gwnum to use only one thread and launch the helpers
-		polymult_launch_helpers (&pm1data.polydata);
-//GW: would need to set atomic		// else pm1_helper (0, &pm1data.gwdata, &pm1data);				// Or just have main thread do the work
+		// Either have the main thread compute every coefficient chain one gwnum at a time using all of gwnum's threads, or set gwnum
+		// to use only one thread and launch the helpers, each computing its own chains.  The first keeps the working set of each
+		// operation small enough to stay in a large L3 cache.  The second has every thread streaming its own gwnums through memory.
+		if (pm1data.threaded_phases) {
+			atomic_set (pm1data.polydata.helper_counter, 0);
+			pm1_helper (0, &pm1data.gwdata, &pm1data);
+		} else
+			polymult_launch_helpers (&pm1data.polydata);
 
 // Check for ESC before doing expensive polymult
 
@@ -15674,10 +15784,18 @@ OutputStr (thread_num, buf); gw_clear_maxerr (&pm1data.gwdata);}
 		pm1data.points = poly2 + 2*pm1data.numrels;		// Points to accumulate were written over higher coefficients of poly2
 //GW:	stop reason/saving?
 
-		// If using polymult helper threads to accumulate the evaluated points, set gwnum to use only one thread and launch the helpers
-//GW		if (use_polymult_multithreading)
+		// Either have the main thread accumulate all the points one gwnum at a time using all of gwnum's threads, or set gwnum to use
+		// only one thread and launch the helpers, each accumulating its own share of the points.
+		for (int i = 0; i < pm1data.polydata.max_num_threads; i++) pm1data.accumulators[i] = NULL;
+		if (pm1data.threaded_phases) {
+			atomic_set (pm1data.polydata.helper_counter, 0);
+			pm1_helper (0, &pm1data.gwdata, &pm1data);
+		} else
 			polymult_launch_helpers (&pm1data.polydata);
-//GW: would need set_atomic		else pm1_helper (0, &pm1data.gwdata, &pm1data);		// Or just have main thread do the work
+
+		// Multiply the accumulators into gg using all threads
+		for (int i = 0; i < pm1data.polydata.max_num_threads; i++)
+			if (pm1data.accumulators[i] != NULL) gwmul3 (&pm1data.gwdata, pm1data.accumulators[i], pm1data.gg, pm1data.gg, GWMUL_STARTNEXTFFT);
 
 // Keep track of the sections processed thusfar
 
@@ -16667,6 +16785,8 @@ typedef struct {
 	gwnum	*poly2[2];	/* Arrays of poly2 coefficients (both halves) for helper routine to compute */
 	uint64_t remaining_poly2_size; /* Number of poly2 coefficients to compute */
 	gwnum	*points;	/* Array of evaluated points for helper routine to accumulate into gg for later GCD */
+	gwnum	*accumulators;	/* Each helper's product of evaluated points.  The main thread multiplies these into gg. */
+	int	threaded_phases; /* TRUE if poly #2 coefficients and gg accumulation are done one gwnum at a time using all threads */
 } pp1handle;
 
 /* Perform cleanup functions. */
@@ -16682,6 +16802,7 @@ void pp1_cleanup (
 	free (pp1data->V_binary), pp1data->V_binary = NULL;
 	free (pp1data->gg_binary), pp1data->gg_binary = NULL;
 	free (pp1data->helper_diffs), pp1data->helper_diffs = NULL;
+	free (pp1data->accumulators), pp1data->accumulators = NULL;
 	polymult_done (&pp1data->polydata);
 	gwdone (&pp1data->gwdata);
 	pp1data->V = pp1data->Vn = pp1data->Vn1 = pp1data->gg = NULL;
@@ -16828,6 +16949,7 @@ int pp1_restore (
 /* Read the first part of the save file */
 
 	if (! read_int (fd, &pp1data->state, &sum)) goto readerr;
+	if (pp1data->state < PP1_STATE_STAGE1 || pp1data->state > PP1_STATE_DONE) goto readerr;	// Unknown state
 	if (! read_int (fd, &numerator, &sum)) goto readerr;
 	if (! read_int (fd, &denominator, &sum)) goto readerr;
 	if (numerator != pp1data->numerator || denominator != pp1data->denominator) {
@@ -16844,6 +16966,7 @@ int pp1_restore (
 		if (! read_uint64 (fd, &pp1data->B_done, &sum)) goto readerr;
 		if (! read_uint64 (fd, &pp1data->interim_B, &sum)) goto readerr;
 		if (! read_uint64 (fd, &pp1data->stage1_prime, &sum)) goto readerr;
+		if (pp1data->stage1_prime > pp1data->interim_B) goto readerr;	// Stage 1 saves are made before passing bound #1
 	}
 
 	else if (pp1data->state == PP1_STATE_MIDSTAGE) {
@@ -16899,10 +17022,15 @@ int pp1_restore (
 			if (! read_uint64 (fd, &pp1data->max_pairmap_Dsections, &sum)) goto readerr;
 			if (! read_int (fd, &pp1data->relp, &sum)) goto readerr;
 			if (! read_array (fd, (char *) pp1data->relp_sets, 32 * sizeof (int16_t), &sum)) goto readerr;
+			if (! pairing_save_values_ok (pp1data->D, pp1data->totrels, pp1data->relp, pp1data->relp_sets, pp1data->Dsection, pp1data->numDsections)) goto readerr;
 			if (! read_uint64 (fd, &pp1data->pairmap_size, &sum)) goto readerr;
-			pp1data->pairmap = (uint8_t *) malloc ((size_t) pp1data->pairmap_size);
-			if (pp1data->pairmap == NULL) goto readerr;
-			if (! read_array (fd, (char *) pp1data->pairmap, (size_t) pp1data->pairmap_size, &sum)) goto readerr;
+			// An empty pairmap means stage 2 stopped while generating the next pairmap.  Leave pairmap NULL so that a new stage 2 plan is made.
+			pp1data->pairmap = NULL;
+			if (pp1data->pairmap_size) {
+				pp1data->pairmap = (uint8_t *) malloc ((size_t) pp1data->pairmap_size);
+				if (pp1data->pairmap == NULL) goto readerr;
+				if (! read_array (fd, (char *) pp1data->pairmap, (size_t) pp1data->pairmap_size, &sum)) goto readerr;
+			}
 			pp1data->pairmap_ptr = pp1data->pairmap;
 		}
 	}
@@ -16962,6 +17090,7 @@ bad_nth_run:
 readerr:
 	_close (fd);
 	gwfree (&pp1data->gwdata, pp1data->gg), pp1data->gg = NULL;
+	free (pp1data->pairmap), pp1data->pairmap = NULL;
 err:
 	return (FALSE);
 }
@@ -17319,7 +17448,7 @@ int pp1_choose_B2 (
 				  uint64_t altB2 = altB1 + (uint64_t) (0.99 * (x.B2 - pp1data->B)); \
 				  x.compared_to_next_i = pp1prob (altB1, altB2) - cost_data.factor_probability; \
 				  x.compared_to_next_i = - fabs (x.compared_to_next_i); \
-				} else x.actual_i = x.i, x.compared_to_next_i = -100.0;
+				} else x.actual_i = x.i, x.compared_to_next_i = -100.0, x.D = 0, x.fac_pct = 0.0;
 
 // Return TRUE if x is better than y.
 // Each D value has its own breakeven point.  Significantly higher D values ought to be more efficient than lower D values.
@@ -17513,7 +17642,7 @@ double pp1_stage2_impl (
 	pp1data->stage2_type = cost_data.stage2_type;
 	if (pp1data->stage2_type == PP1_STAGE2_PAIRING) {
 		pp1data->totrels = (int) cost_data.c.totrels;
-		memcpy (pp1data->relp_sets, cost_data.c.relp_sets, sizeof (pp1data->relp_sets));
+		copy_relp_sets (pp1data->relp_sets, cost_data.c.relp_sets);
 		pp1data->max_pairmap_Dsections = cost_data.c.max_pairmap_Dsections;
 	} else {
 		pp1data->poly1_size = cost_data.c.numrels;
@@ -17961,7 +18090,8 @@ void pp1_ext_pow (
 
 void pp1_helper (
 	int	helper_num,	// 0 = main thread, 1+ = helper thread num
-	gwhandle *gwdata,	// Single-threaded, thread-safe gwdata (probably cloned) to use
+	gwhandle *gwdata,	// Single-threaded, thread-safe gwdata (probably cloned) to use.  Or the main thread's multithreaded gwdata
+				// when the main thread does all the work (threaded_phases).
 	void	*info)
 {
 	pp1handle *pp1data = (pp1handle *) info;
@@ -18014,13 +18144,10 @@ void pp1_helper (
 			else gwmul3 (gwdata, pp1data->points[point], accumulator, accumulator, GWMUL_STARTNEXTFFT);
 		}
 
-		// Now apply the accumulator to gg
-		if (accumulator != NULL) {
-			gwfft (gwdata, accumulator, accumulator);
-			gwmutex_lock (&pp1data->polydata.poly_mutex);
-			gwmul3 (gwdata, accumulator, pp1data->gg, pp1data->gg, GWMUL_STARTNEXTFFT);
-			gwmutex_unlock (&pp1data->polydata.poly_mutex);
-		}
+		// Hand the accumulator to the main thread, which multiplies the accumulators into gg using all threads once the helpers
+		// are done.  Multiplying into gg here would mean single-threaded multiplies, one helper at a time under a mutex, while
+		// the other threads sit idle.
+		pp1data->accumulators[helper_num] = accumulator;
 	}
 }
 
@@ -18161,6 +18288,7 @@ restart:
 	gwset_safety_margin (&pp1data.gwdata, IniGetFloat (INI_FILE, "ExtraSafetyMargin", 0.0));
 	gwset_larger_fftlen_count (&pp1data.gwdata, maxerr_restart_count < 3 ? maxerr_restart_count : 3);
 	gwset_minimum_fftlen (&pp1data.gwdata, w->minimum_fftlen);
+	gwset_using_polymult (&pp1data.gwdata);		// Stage 2 may use polymult with this gwdata if it keeps the stage 1 FFT length
 	gwset_use_spin_wait (&pp1data.gwdata, IniGetInt (INI_FILE, "SpinWait", 0));
 	res = gwsetup (&pp1data.gwdata, w->k, w->b, w->n, w->c);
 	if (res) {
@@ -19201,6 +19329,7 @@ OutputStr (thread_num, buf); }
 						    pp1data.C_done, pp1data.C, pp1data.max_pairmap_Dsections, &pp1data.pairmap, &pp1data.pairmap_size);
 			if (stop_reason) {
 //GW:				is save possible here with no pairmap generated?
+				pp1data.pairmap_ptr = pp1data.pairmap;
 				pp1_save (&pp1data);
 				goto exit;
 			}
@@ -19317,6 +19446,12 @@ pp1_polymult:
 	// Each helper computes every helper_count-th poly #2 coefficient.  Each helper must have at least one coefficient to compute.
 	pp1data.helper_count = pp1data.stage2_threads;
 	if (pp1data.helper_count > pp1data.num_points) pp1data.helper_count = (int) pp1data.num_points;
+
+	// Decide how to thread computing poly #2 coefficients and accumulating gg.  Allocate the array where helpers return their products of points.
+	pp1data.threaded_phases = IniGetInt (INI_FILE, "Stage2ThreadedPhases", 1);
+	free (pp1data.accumulators);
+	pp1data.accumulators = (gwnum *) malloc (pp1data.polydata.max_num_threads * sizeof (gwnum));
+	if (pp1data.accumulators == NULL) goto lowmem;
 
 // Polymult stage 2 does not need a prime sieve
 
@@ -19708,7 +19843,14 @@ OutputStr (thread_num, buf); gw_clear_maxerr (&pp1data.gwdata);
 		pp1data.helper_work = PP1_COMPUTE_POLY2;				// Work type for helper to do
 		pp1data.poly2[0] = poly2[0];						// Arrays of poly2 coefficients
 		pp1data.poly2[1] = poly2[1];
-		polymult_launch_helpers (&pp1data.polydata);
+		// Either have the main thread compute every coefficient chain one gwnum at a time using all of gwnum's threads, or set gwnum
+		// to use only one thread and launch the helpers, each computing its own chains.  The first keeps the working set of each
+		// operation small enough to stay in a large L3 cache.  The second has every thread streaming its own gwnums through memory.
+		if (pp1data.threaded_phases) {
+			atomic_set (pp1data.polydata.helper_counter, 0);
+			pp1_helper (0, &pp1data.gwdata, &pp1data);
+		} else
+			polymult_launch_helpers (&pp1data.polydata);
 
 // Check for ESC before doing expensive polymult
 
@@ -19743,7 +19885,19 @@ OutputStr (thread_num, buf); gw_clear_maxerr (&pp1data.gwdata);}
 		pp1data.polydata.helper_callback_data = &pp1data;
 		pp1data.helper_work = PP1_ACCUMULATING_GG;			// Work type for helper to do
 		pp1data.points = poly2[1] + 2*pp1data.numrels;			// Points to accumulate were written over higher coefficients of poly2
-		polymult_launch_helpers (&pp1data.polydata);
+
+		// Either have the main thread accumulate all the points one gwnum at a time using all of gwnum's threads, or set gwnum to use
+		// only one thread and launch the helpers, each accumulating its own share of the points.
+		for (int i = 0; i < pp1data.polydata.max_num_threads; i++) pp1data.accumulators[i] = NULL;
+		if (pp1data.threaded_phases) {
+			atomic_set (pp1data.polydata.helper_counter, 0);
+			pp1_helper (0, &pp1data.gwdata, &pp1data);
+		} else
+			polymult_launch_helpers (&pp1data.polydata);
+
+		// Multiply the accumulators into gg using all threads
+		for (int i = 0; i < pp1data.polydata.max_num_threads; i++)
+			if (pp1data.accumulators[i] != NULL) gwmul3 (&pp1data.gwdata, pp1data.accumulators[i], pp1data.gg, pp1data.gg, GWMUL_STARTNEXTFFT);
 
 // Keep track of the sections processed thusfar
 

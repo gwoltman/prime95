@@ -546,6 +546,9 @@ void polymult_init (
 	// Set default tuning parameters (L2 = 256KB, L3 = 6MB)
 	polymult_default_tuning (pmdata, 256, 6144);
 
+	// Polymult stores extra values in the header of zero-padded gwnums.  Only gwnums allocated after gwset_using_polymult have room for them.
+	ASSERTG (!pmdata->gwdata->ZERO_PADDED_FFT || pmdata->gwdata->polymult || pmdata->gwdata->information_only);
+
 	// Init FFT(1) if needed
 	if (!pmdata->gwdata->information_only) {
 		if (pmdata->gwdata->GENERAL_MMGW_MOD || pmdata->gwdata->k != 1.0) gwuser_init_FFT1 (pmdata->gwdata);

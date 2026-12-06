@@ -1370,7 +1370,7 @@ void gmaskbits (	/* keep rightmost bits. Equivalent to g = g%2^bits. */
 	if (size <= words) return;
 
 	if (rem) {
-		g->n[words] &= ((1 << rem) - 1);
+		g->n[words] &= ((1U << rem) - 1);
 		words++;
 	}
 	g->sign = (g->sign < 0) ? -words : words;
@@ -1864,9 +1864,9 @@ giant popg (
 
 	ASSERTG (size >= 0);
 
-/* Malloc our giant */
+/* Malloc our giant.  Round the size up so that the next giant allocated from this block is properly aligned. */
 
-	memsize = sizeof (gstacknode) + sizeof (giantstruct) + size * sizeof (uint32_t);
+	memsize = (unsigned long) round_up_to_multiple_of (sizeof (gstacknode) + sizeof (giantstruct) + size * sizeof (uint32_t), sizeof (void *));
 	if (memsize > gdata->blksize) {
 		s = (gstacknode *) malloc (memsize);
 		memmove (s, &gdata->stack, sizeof (gstacknode));
@@ -1918,7 +1918,8 @@ void pushg (
 int bitlen (
 	giant	g)
 {
-	int 	b = 32, c = 1<<31, w, size;
+	int 	b = 32, size;
+	uint32_t c = 1U << 31, w;
 
 	ASSERTG (g->sign == 0 || g->n[abs(g->sign)-1] != 0);
 
@@ -2155,7 +2156,7 @@ void addsignal (
 		m2 = (int) (f + TWO24PLUSHALF) + carry;
 		carry = (m2 >> 16) - 256;
 
-		value = ((m2 & 0xFFFF) << 16) + (m1 & 0xFFFF);
+		value = (int) (((uint32_t) (m2 & 0xFFFF) << 16) + (uint32_t) (m1 & 0xFFFF));	// Shift unsigned, the top half can set bit 31
 		if (++j == size) break;
 		x->n[j-1] = value;
 	}
@@ -2281,7 +2282,7 @@ void gsetlength (	/* Set the length of g to n bits (g = g mod 2^n) */
 	ASSERTG (g->sign >= (n >> 5));
 
 	size = (n + 31) >> 5;
-	if (n & 31) g->n[size-1] &= (1 << (n & 31)) - 1;
+	if (n & 31) g->n[size-1] &= (1U << (n & 31)) - 1;
 	while (size && g->n[size-1] == 0) size--;
 	g->sign = size;
 }

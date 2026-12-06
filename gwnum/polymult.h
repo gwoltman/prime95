@@ -49,6 +49,7 @@ uint64_t polymult_mem_required (
 	int	options);		// Polymult options
 
 /* Callers of the polymult routines must first allocate a pmhandle (on the heap or stack) and pass it to all polymult routines. */
+/* The gwhandle must have been set up after calling gwset_using_polymult: zero-padded FFTs then reserve the larger gwnum header polymult uses. */
 // Initialize a polymult handle
 void polymult_init (
 	pmhandle *pmdata,		// Handle for polymult library that needs initializing

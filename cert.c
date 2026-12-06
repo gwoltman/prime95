@@ -198,6 +198,9 @@ int readCertSaveFile (			/* Returns TRUE if succsessful */
 		}
 	}
 
+	// Shift counts are less than n
+	if (cs->units_bit >= w->n || cs->alt_units_bit >= w->n) goto err;
+
 	// Validate checksum and return
 	if (filesum != sum) goto err;
 	if (!read_footer (fd, w)) goto err;
@@ -414,8 +417,14 @@ begin:	memset (&cs, 0, sizeof (cs));
 		}
 		array[arraylen-1] = 0;		// Zero-pad the top few bytes
 
-/* Contact PrimeNet for the starting residue */
+/* Contact PrimeNet for the starting residue.  Without PrimeNet communication we cannot get it, skip this work unit for now. */
 
+		if (!USE_PRIMENET) {
+			OutputStr (thread_num, "Cannot get CERT starting value when not communicating with PrimeNet (UsePrimenet=0).\n");
+			free (array);
+			stop_reason = STOP_RETRY_LATER;
+			goto exit;
+		}
 		if (ProofGetData (w->assignment_uid, array, residue_size, md5) != PRIMENET_NO_ERROR || !isHex (md5)) {
 			OutputBoth (thread_num, "Error getting CERT starting value.\n");
 			free (array);
@@ -449,7 +458,7 @@ begin:	memset (&cs, 0, sizeof (cs));
 		// Generate a random initial shift count.  Initial shift count can't be larger than n.
 		// Perform the initial rotate left.
 		srand ((unsigned) time (NULL));
-		cs.units_bit = ((rand () << 16) + rand ()) % w->n;
+		cs.units_bit = (((uint32_t) rand () << 16) + rand ()) % w->n;
 		gwrotate_left (&cs.gwdata, cs.x, cs.units_bit);
 
 		// Gerbicz error checking expects alt_x to be a copy of x at the start of a block

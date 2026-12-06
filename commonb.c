@@ -2102,8 +2102,9 @@ void start_one_worker (
 	}
 	ACTIVE_WORKERS[thread_num] = 1;
 
-	// Restart the worker
-	restart_one_waiting_worker (thread_num, RESTART_USER_START);
+	// Restart the worker.  A worker that was stopped while it was waiting for work may not have noticed the stop and still be waiting for work,
+	// so wake it there too.  restart_workers_waiting_for_memory skips stopped workers, so it may have missed a memory restart while stopped.
+	restart_one_waiting_worker (thread_num, RESTART_USER_START | RESTART_WORK_AVAILABLE);
 }
 
 void stop_one_worker (
@@ -2123,6 +2124,7 @@ void stop_one_worker (
 void implement_stop_one_worker (
 	int	thread_num)
 {
+	int	no_wait;
 
 /* If some race condition has caused the worker active flag */
 /* to be set, then do not wait for an event. */
@@ -2139,14 +2141,17 @@ void implement_stop_one_worker (
 
 	set_memory_usage (thread_num, 0, 0);
 
-/* Initialize and then wait for the event */
+/* Initialize and then wait for the event.  start_one_worker sets ACTIVE_WORKERS and then signals the event only if it is already */
+/* initialized, and so do ESC and the restart requests.  A request that arrives before we initialize the event signals nothing, so look for one */
+/* once it is initialized and, if there is one, do not wait. */
 
 	gwevent_init (&USER_START_OR_STOP[thread_num]);
 	gwevent_reset (&USER_START_OR_STOP[thread_num]);
 	gwmutex_lock (&EVENT_MUTEX);
 	USER_START_OR_STOP_INITIALIZED[thread_num] = 1;
+	no_wait = ACTIVE_WORKERS[thread_num] || WORKERS_STOPPING || STOP_FOR_RESTART || STOP_FOR_REREAD_INI;
 	gwmutex_unlock (&EVENT_MUTEX);
-	gwevent_wait (&USER_START_OR_STOP[thread_num], 0);
+	if (! no_wait) gwevent_wait (&USER_START_OR_STOP[thread_num], 0);
 	gwmutex_lock (&EVENT_MUTEX);
 	USER_START_OR_STOP_INITIALIZED[thread_num] = 0;
 	gwevent_destroy (&USER_START_OR_STOP[thread_num]);
@@ -3086,7 +3091,16 @@ again:	clearThreadHandleArray ();
 		OutputStr (MAIN_THREAD_NUM, "Error rereading INI files.\n");
 		return;
 	}
-	if (LAUNCH_TYPE == LD_CONTINUE) ld->num_threads = NUM_WORKERS;
+	if (LAUNCH_TYPE == LD_CONTINUE) {
+
+/* If the number of workers went up, run the new workers too.  mark_workers_active only marked the workers that existed when the */
+/* user chose Test/Continue, so a new worker would otherwise stop at once as if the user had stopped it.  It would also be beyond */
+/* WORKERS_ACTIVE, where Test/Continue cannot start it. */
+
+		for (tnum = WORKERS_ACTIVE; tnum < NUM_WORKERS; tnum++) ACTIVE_WORKERS[tnum] = 1;
+		ld->num_threads = NUM_WORKERS;
+		WORKERS_ACTIVE = NUM_WORKERS;
+	}
 
 /* Initialize flags that cause the workers to stop at the appropriate time */
 
@@ -3549,13 +3563,17 @@ check_stop_code:
 	{
 		int	exit_wait_time = IniGetInt (INI_FILE, "ExitWhenOutOfWork", 0);
 		if (exit_wait_time) {
-			Sleep (exit_wait_time * 1000);
+			// Wait up to exit_wait_time seconds for the results and proof files to be sent to the server.  Exit sooner if there is nothing left to send
+			// (or immediately, if not using PrimeNet) or if the user is stopping the program.
+			for (int waited = 0; waited < exit_wait_time && !WORKERS_STOPPING && primenet_transfers_pending (); waited += 5) Sleep (5 * 1000);
 			return (0);
 		}
 	}
 #endif
 
 /* Output a message saying this worker is waiting for work */
+
+	int	stop_requested;
 
 	title (thread_num, "Waiting for work");
 	OutputStr (thread_num, "No work to do at the present time.  Waiting.\n");
@@ -3565,10 +3583,14 @@ check_stop_code:
 /* the spooled message.  The event latches a signal, but only once it is armed -- signalling it any earlier is a no-op and would */
 /* leave us asleep for the full timeout with a restart request pending. */
 
+/* A request that came before we armed the event (ESC, a restart, or a memory change) signalled nothing, so it is still pending in its flag. */
+/* Look for those flags once the event is armed and do not wait if one is set, since nothing will signal us for it again. */
+
 	gwevent_init (&WORK_AVAILABLE_OR_STOP[thread_num]);
 	gwevent_reset (&WORK_AVAILABLE_OR_STOP[thread_num]);
 	gwmutex_lock (&EVENT_MUTEX);
 	WORK_AVAILABLE_OR_STOP_INITIALIZED[thread_num] = 1;
+	stop_requested = WORKERS_STOPPING || STOP_FOR_RESTART || STOP_FOR_REREAD_INI || STOP_FOR_MEM_CHANGED[thread_num];
 	gwmutex_unlock (&EVENT_MUTEX);
 
 /* Set memory usage to zero */
@@ -3584,7 +3606,7 @@ check_stop_code:
 /* OR user entering new work via the dialog boxes OR the discovery of a .add */
 /* file OR wait for a thread stop event (like ESC or shutdown). */
 
-	gwevent_wait (&WORK_AVAILABLE_OR_STOP[thread_num], 3600);
+	if (! stop_requested) gwevent_wait (&WORK_AVAILABLE_OR_STOP[thread_num], 3600);
 	gwmutex_lock (&EVENT_MUTEX);
 	WORK_AVAILABLE_OR_STOP_INITIALIZED[thread_num] = 0;
 	gwevent_destroy (&WORK_AVAILABLE_OR_STOP[thread_num]);
@@ -3777,6 +3799,17 @@ int saveFileExists (
 winner:	if (state->read_attempt != 1) {
 		sprintf (buf, ALTSAVE_MSG, state->current_filename);
 		OutputBoth (state->thread_num, buf);
+	}
+
+/* A .write file is the only save file when a crash or power loss came after the first save file was completely written but before it was */
+/* renamed (or after every other save file was lost).  Resume from it as the save file it would have become.  Otherwise the next save opens */
+/* the same .write file and truncates it, and until that save completes the work unit has no valid save file. */
+
+	if (strcmp (state->current_filename + strlen (state->base_filename), ".write") == 0 && ! fileExists (state->base_filename)) {
+		sprintf (buf, "Renaming %s to %s\n", state->current_filename, state->base_filename);
+		OutputBoth (state->thread_num, buf);
+		if (rename (state->current_filename, state->base_filename) == 0)
+			strcpy (state->current_filename, state->base_filename);
 	}
 	state->a_save_file_existed = 1;
 	if (state->read_attempt < 50) state->a_non_bad_save_file_existed = 1;
@@ -5554,6 +5587,7 @@ begin:	factor_found = 0;
 			    read_long (fd, &endpthi, NULL) &&
 			    read_long (fd, &endptlo, NULL) &&
 			    read_footer (fd, w) &&
+			    pass < 16 && bits < 96 &&		// There are 16 passes and factors are below 2^96 (FACHSW holds bits 64-95)
 			    (fachsw < endpthi || (fachsw == endpthi && facmsw < endptlo))) {
 				facdata.asm_data->FACHSW = fachsw;
 				facdata.asm_data->FACMSW = facmsw;
@@ -6831,7 +6865,7 @@ begin:	gwinit (&lldata.gwdata);
 			uint32_t hi, lo;
 			// Generate a random initial shift count
 			srand ((unsigned) time (NULL));
-			lldata.units_bit = (rand () << 16) + rand ();
+			lldata.units_bit = ((uint32_t) rand () << 16) + rand ();
 			if (CPU_FLAGS & CPU_RDTSC) { rdtsc(&hi,&lo); lldata.units_bit += lo; }
 			// Let user override random initial shift count
 			lldata.units_bit = IniGetInt (INI_FILE, "InitialShiftCount", lldata.units_bit);
@@ -8458,7 +8492,7 @@ int lucas_QA (
 
 		if (lldata.units_bit >= p) {
 			uint32_t hi, lo;
-			lldata.units_bit = (rand () << 16) + rand ();
+			lldata.units_bit = ((uint32_t) rand () << 16) + rand ();
 			if (CPU_FLAGS & CPU_RDTSC) {
 				rdtsc (&hi, &lo);
 				lldata.units_bit += lo;
@@ -10430,6 +10464,7 @@ struct prp_state {
 	int	proof_power;		/* PRP proof power (see Mihai's documents) */
 	int	proof_power_mult;	/* Run the proof power multiple times to simulate a higher power */
 	int	hashlen;		/* Size (in bits) of proof hashes.  Must be between 32 and 64 inclusive */
+#define MAX_PROOF_POWER	21		/* Largest proof power generateProofFile can handle */
 	int	isProbablePrime;	/* True is PRP test found a probable prime */
 	int	have_res2048;		/* True if a 2048-bit residue is available */
 	char	residues_filename[500];	/* Filename for the proof interim residues */
@@ -10973,7 +11008,7 @@ int generateProofFile (
 	for ( ; ; ) {
 		int	fd, fdout, rc, i, stop_reason;
 		int64_t	proof_header_size, proof_residues_size, proof_file_size, proof_file_start_offset;
-		uint64_t h[20];
+		uint64_t h[MAX_PROOF_POWER-1];
 		hash256_t rooth, *prevh, thish;
 		gwnum	M;
 		MD5_CTX context;
@@ -10984,6 +11019,7 @@ int generateProofFile (
 
 		fd = -1;
 		fdout = -1;
+		proof_file_start_offset = -1;	/* Not positioned yet.  A failure this early must leave any existing proof file alone. */
 		MD5Init (&context);
 		M = gwalloc (gwdata);
 		if (M == NULL) {
@@ -11180,7 +11216,9 @@ pfail_wont_get_better:
 		if (proofgen_waits > 2) proofgen_waits = 2;
 pfail:		if (fd >= 0) _close (fd);
 		if (fdout >= 0) {
-			_chsize_s (fdout, proof_file_start_offset);
+			// Discard what this attempt wrote.  If we failed before positioning the file we wrote nothing but the header, and the
+			// file may hold earlier partial proofs (or a complete proof) whose interim residues are gone -- leave it untouched.
+			if (proof_file_start_offset >= 0) _chsize_s (fdout, proof_file_start_offset);
 			_close (fdout);
 			if (proof_file_start_offset == 0) _unlink (tmp_proof_filename);
 		}
@@ -11316,6 +11354,42 @@ int prpBookkeepingOK (
 		if (w->n > 1 && expected != ps->units_bit) return (FALSE);
 	}
 	return (TRUE);
+}
+
+/* Check the state and iteration counters read from a PRP save file.  Save files are written after the PRP loop's state machine */
+/* has run, so the next iteration must pass the loop's "Can't happen" checks and prpBookkeepingOK.  No counter can be past the */
+/* end of the test: about log2(k*b^n) squarings plus (for version 1 proofs) fewer than proof_power_mult << proof_power more. */
+
+int prpSaveFileCountersOK (
+	struct prp_state *ps,
+	struct work_unit *w)
+{
+	double	max_counter = (double) w->n * log2 ((double) w->b) + log2 (w->k) + 64.0 + ldexp ((double) ps->proof_power_mult, ps->proof_power);
+
+	if ((double) ps->counter > max_counter || (double) prpXCounter (ps) > max_counter) return (FALSE);
+	switch (ps->state) {
+	case PRP_STATE_NORMAL:
+	case PRP_STATE_GERB_START_BLOCK:
+	case PRP_STATE_GERB_FINAL_MULT:
+		break;
+	case PRP_STATE_DCHK_PASS1:
+	case PRP_STATE_DCHK_PASS2:
+	case PRP_STATE_GERB_END_BLOCK:
+		if (ps->counter < ps->start_counter || ps->counter >= ps->end_counter) return (FALSE);
+		break;
+	case PRP_STATE_GERB_MID_BLOCK:
+		if (ps->counter < ps->start_counter || ps->counter >= ps->next_mul_counter || ps->next_mul_counter > ps->end_counter) return (FALSE);
+		break;
+	case PRP_STATE_GERB_MID_BLOCK_MULT:
+		if (ps->counter < ps->start_counter || ps->counter + 1 >= ps->end_counter) return (FALSE);
+		break;
+	case PRP_STATE_GERB_END_BLOCK_MULT:
+		if (ps->counter + 1 != ps->end_counter) return (FALSE);
+		break;
+	default:
+		return (FALSE);
+	}
+	return (prpBookkeepingOK (ps, w));
 }
 
 /* Compare a (possibly shifted) gwnum to prp_base^power mod k*b^n+c.  Used to check values that are not protected by error checking. */
@@ -11488,6 +11562,9 @@ int readPRPSaveFile (
 	int	fd;
 	unsigned long savefile_prp_base;
 	uint32_t version, sum, filesum;
+	// Settings chosen before save files are read.  A save file replaces them; restore them if the save file cannot be used.
+	int	entry_error_check_type = ps->error_check_type, entry_proof_power = ps->proof_power, entry_hashlen = ps->hashlen;
+	int	entry_proof_power_mult = ps->proof_power_mult, entry_md5_residues = ps->md5_residues, entry_proof_version = ps->proof_version;
 
 	// Open the save file
 	fd = _open (filename, _O_BINARY | _O_RDONLY);
@@ -11518,8 +11595,9 @@ int readPRPSaveFile (
 		if (ps->two_power_opt) goto err;		// Alternatively we could re-init PRP code with two_power_opt off
 	}
 
-	// Validate save file's PRP base is the desired PRP base
+	// Validate save file's PRP base is the desired PRP base, and the shift count (which is less than n)
 	if (savefile_prp_base != ps->prp_base) goto err;
+	if (ps->units_bit >= w->n) goto err;
 
 	// Read in fields introduced in version 3
 	if (version >= 3) {
@@ -11534,6 +11612,7 @@ int readPRPSaveFile (
 		if (!read_long (fd, &savefile_state, &sum)) goto err;
 		ps->state = savefile_state;
 		if (!read_long (fd, &ps->alt_units_bit, &sum)) goto err;
+		if (ps->alt_units_bit >= w->n) goto err;
 		if (!read_long (fd, &ps->L, &sum)) goto err;
 		if (!read_long (fd, &ps->start_counter, &sum)) goto err;
 		if (!read_long (fd, &ps->next_mul_counter, &sum)) goto err;
@@ -11547,8 +11626,11 @@ int readPRPSaveFile (
 	if (version >= 5) {
 		unsigned long savefile_proof_power, savefile_hashlen, savefile_isProbablePrime, savefile_have_res2048;
 		if (!read_long (fd, &savefile_proof_power, &sum)) goto err;
-		ps->proof_power = savefile_proof_power;
 		if (!read_long (fd, &savefile_hashlen, &sum)) goto err;
+		// Reject proof settings the proof code cannot handle (before they replace the settings used if this file is rejected)
+		if (savefile_proof_power > MAX_PROOF_POWER) goto err;
+		if (savefile_proof_power && (savefile_hashlen < 32 || savefile_hashlen > 64)) goto err;
+		ps->proof_power = savefile_proof_power;
 		ps->hashlen = savefile_hashlen;
 		if (!read_long (fd, &savefile_isProbablePrime, &sum)) goto err;
 		ps->isProbablePrime = savefile_isProbablePrime;
@@ -11566,6 +11648,9 @@ int readPRPSaveFile (
 	if (version >= 6) {
 		unsigned long savefile_proof_power_mult, savefile_md5_residues;
 		if (!read_long (fd, &savefile_proof_power_mult, &sum)) goto err;
+		// The proof code divides the test's squarings by proof_power_mult and computes proof_power_mult << proof_power in an int
+		if (savefile_proof_power_mult < 1 || savefile_proof_power_mult > w->n ||
+		    savefile_proof_power_mult > (unsigned long) (INT_MAX >> ps->proof_power)) goto err;
 		ps->proof_power_mult = savefile_proof_power_mult;
 		if (!read_long (fd, &savefile_md5_residues, &sum)) goto err;
 		ps->md5_residues = savefile_md5_residues;
@@ -11578,6 +11663,7 @@ int readPRPSaveFile (
 	if (version >= 7) {
 		unsigned long savefile_proof_version;
 		if (!read_long (fd, &savefile_proof_version, &sum)) goto err;
+		if (savefile_proof_version != 1 && savefile_proof_version != 2) goto err;
 		ps->proof_version = savefile_proof_version;
 	} else {
 		ps->proof_version = 1;
@@ -11591,6 +11677,10 @@ int readPRPSaveFile (
 		ps->x_iters = prpXCounter (ps);
 		ps->initial_units_bit = PRP_UNKNOWN_SHIFT;
 	}
+
+	// Reject states and iteration counters that a PRP test cannot have written.  The PRP loop checks them after each iteration
+	// and, finding them impossible, restarts from the last save file -- which would be this same save file, forever.
+	if (!prpSaveFileCountersOK (ps, w)) goto err;
 
 	// In version 3, we did not delay the final multiply in calculation of checksum #1.
 	// We must ignore some save files because the version 3 and version 4 states are subtly different.
@@ -11629,6 +11719,12 @@ int readPRPSaveFile (
 	_close (fd);
 	return (TRUE);
 err:	_close (fd);
+	ps->error_check_type = entry_error_check_type;
+	ps->proof_power = entry_proof_power;
+	ps->hashlen = entry_hashlen;
+	ps->proof_power_mult = entry_proof_power_mult;
+	ps->md5_residues = entry_md5_residues;
+	ps->proof_version = entry_proof_version;
 	return (FALSE);
 }
 
@@ -11940,6 +12036,18 @@ int prp (
 	if (w->prp_base) ps.prp_base = w->prp_base;
 	else ps.prp_base = IniGetInt (INI_FILE, "PRPBase", 3);
 
+/* Gwnum's mul-by-const code takes an int.  Larger PRP bases give wrong results or endless restarts. */
+
+	if (ps.prp_base > 0x7FFFFFFF) {
+		char	string_rep[80];
+		gw_as_string (string_rep, w->k, w->b, w->n, w->c);
+		sprintf (buf, w->prp_base ? "PRP base %u for %s is too large, the maximum is 2147483647.  Skipping this work unit.\n" :
+					    "PRPBase=%u for %s is too large, the maximum is 2147483647.  Skipping this work unit.\n",
+			 ps.prp_base, string_rep);
+		OutputBoth (thread_num, buf);
+		return (STOP_WORK_UNIT_COMPLETE);
+	}
+
 /* If the Primenet server has not specified a PRP residue type (for double-checking), then by default we */
 /* return a standard Fermat PRP residue on k*b^n+c (i.e. calculate base^(k*b^n+c-1)) */
 
@@ -11987,7 +12095,10 @@ int prp (
 		if (ps.residue_type == PRIMENET_PRP_TYPE_FERMAT_VAR) ps.residue_type = PRIMENET_PRP_TYPE_FERMAT;
 		else if (ps.residue_type == PRIMENET_PRP_TYPE_SPRP_VAR) ps.residue_type = PRIMENET_PRP_TYPE_SPRP;
 	}
-	initiallog2k_iters = (int) floor (log2 (w->k));
+	// This is floor (log2 (k)).  Do not use log2, it rounds up to an integer for some k just below 2^50 through 2^53.
+	int	k_exponent;
+	(void) frexp (w->k, &k_exponent);
+	initiallog2k_iters = k_exponent - 1;
 
 /* If k=1,b=2 and we are doing a traditional Fermat PRP implementation, then interim residues are output based on the bit */
 /* representation of N = 2^n + c - 1.  N looks like this:
@@ -12081,6 +12192,10 @@ int prp (
 		// processing load somewhat and reduce the bandwidth required for obtaining proof files.  We hope to never use this option.
 		ps.proof_power = IniSectionGetInt (INI_FILE, SEC_PrimeNet, KEY_ProofPower, ps.proof_power);
 		ps.proof_power_mult = IniSectionGetInt (INI_FILE, SEC_PrimeNet, KEY_ProofPowerMult, ps.proof_power_mult);
+		if (ps.proof_power < 5) ps.proof_power = 0;
+		if (ps.proof_power > best_power) ps.proof_power = best_power;
+		if (ps.proof_power_mult < 1) ps.proof_power_mult = 1;
+		if (ps.proof_power_mult > 4) ps.proof_power_mult = 4;
 	}
 
 /* Init the write save file state.  This remembers which save files are Gerbicz-checked.  Do this initialization */
@@ -12110,6 +12225,28 @@ begin:	N = exp = NULL;
 	gwset_safety_margin (&gwdata, IniGetFloat (INI_FILE, "ExtraSafetyMargin", 0.0));
 	gwset_use_spin_wait (&gwdata, IniGetInt (INI_FILE, "SpinWait", 0));
 	res = gwsetup (&gwdata, w->k, w->b, w->n, w->c);
+
+/* The PRP base is passed to gwnum as the maximum mul-by-const.  For some small numbers no FFT can handle a large base. */
+/* If the default mul-by-const would work, the base is the problem.  Print an error message and skip the work unit. */
+
+	if (res && res != GWERROR_TOO_SMALL && ps.prp_base > 3) {
+		gwhandle test_gwdata;
+		int	test_res;
+		gwinit (&test_gwdata);
+		gwset_minimum_fftlen (&test_gwdata, w->minimum_fftlen);
+		gwset_safety_margin (&test_gwdata, IniGetFloat (INI_FILE, "ExtraSafetyMargin", 0.0));
+		test_res = gwsetup (&test_gwdata, w->k, w->b, w->n, w->c);
+		gwdone (&test_gwdata);
+		if (test_res == 0) {
+			gw_as_string (string_rep, w->k, w->b, w->n, w->c);
+			gwdone (&gwdata);
+			sprintf (buf, w->prp_base ? "PRP base %u is too large for the FFT code to handle on %s.  Skipping this work unit.\n" :
+						    "PRPBase=%u is too large for the FFT code to handle on %s.  Skipping this work unit.\n",
+				 ps.prp_base, string_rep);
+			OutputBoth (thread_num, buf);
+			return (STOP_WORK_UNIT_COMPLETE);
+		}
+	}
 
 /* If we were unable to init the FFT code, then print an error message */
 /* and return an error code. */
@@ -12243,9 +12380,10 @@ begin:	N = exp = NULL;
 				OutputBoth (thread_num, ALLSAVEBAD_MSG);
 				return (0);
 			}
-			/* No save files existed, start from scratch. */
+			/* No save files existed, start from scratch.  Do not use the state of a save file that was rejected. */
 			ps.counter = 0;
 			ps.error_count = 0;
+			ps.state = PRP_STATE_NORMAL;
 			first_iter_msg = FALSE;
 			break;
 		}
@@ -12445,20 +12583,20 @@ begin:	N = exp = NULL;
 	if (ps.counter == 0) {
 		/* For Mersenne numbers we support FFT data shifting */
 		if (w->k == 1.0 && w->b == 2 && w->n > 1000 && w->c == -1) {
-			unsigned long word, bit_in_word;
 			// Generate a random initial shift count
 			srand ((unsigned) time (NULL));
-			ps.units_bit = (rand () << 16) + rand ();
+			ps.units_bit = ((uint32_t) rand () << 16) + rand ();
 			if (CPU_FLAGS & CPU_RDTSC) { uint32_t hi,lo; rdtsc(&hi,&lo); ps.units_bit += lo; }
 			// Let user override random initial shift count
 			ps.units_bit = IniGetInt (INI_FILE, "InitialShiftCount", ps.units_bit);
 			// Initial shift count can't be larger than n-64 (the -64 avoids wraparound in setting intial value)
 			ps.units_bit = ps.units_bit % (w->n - 64);
-			// Perform the initial shift, putting at most 24-bits in a word (should be safe)
-			dbltogw (&gwdata, 0.0, ps.x);
-			bitaddr (&gwdata, ps.units_bit, &word, &bit_in_word);
-			set_fft_value (&gwdata, ps.x, word, (ps.prp_base << bit_in_word) & 0xFFFFFF);
-			set_fft_value (&gwdata, ps.x, word+1, ps.prp_base >> (24 - bit_in_word));
+			// Perform the initial shift
+			giant	tmp = popg (&gwdata.gdata, ((unsigned long) gwdata.bit_length >> 5) + 5);
+			ultog (ps.prp_base, tmp);
+			gshiftleft (ps.units_bit, tmp);
+			gianttogw (&gwdata, tmp, ps.x);
+			pushg (&gwdata.gdata, 1);
 		} else {
 			ps.units_bit = 0;
 			dbltogw (&gwdata, (double) ps.prp_base, ps.x);
@@ -12928,7 +13066,7 @@ OutputStr (thread_num, "Iteration failed.\n");
 			if (ps.state == PRP_STATE_NORMAL || ps.state == PRP_STATE_GERB_MID_BLOCK || ps.state == PRP_STATE_DCHK_PASS1) {
 				// Make sure x has had the right number of squarings, the shift count is right, and the exponent is not corrupt
 				if (!prpBookkeepingOK (&ps, w) || expChecksum (exp) != exp_checksum ||
-				    (ps.two_power_opt && final_residue_counter != (unsigned long) floor (log2 (w->k)) +
+				    (ps.two_power_opt && final_residue_counter != initiallog2k_iters +
 							(ps.residue_type == PRIMENET_PRP_TYPE_FERMAT || ps.residue_type == PRIMENET_PRP_TYPE_FERMAT_VAR ||
 							 ps.residue_type == PRIMENET_PRP_TYPE_COFACTOR ? w->n : w->n - 1))) {
 					OutputBoth (thread_num, ERRMSG10);

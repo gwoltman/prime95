@@ -5266,7 +5266,7 @@ int internal_gwsetup (
 		gwiter_get_fft_value (&iter, &val2);
 		ASSERTG (val2 == -123456789);
 	}
-	unsigned long rand_start = ((rand () << 16) + rand ()) % gwdata->FFTLEN;
+	unsigned long rand_start = (((uint32_t) rand () << 16) + rand ()) % gwdata->FFTLEN;
 	gwiter_init (gwdata, &iter, g, rand_start);
 	for (unsigned long i = rand_start; i < gwdata->FFTLEN; i++, gwiter_next (&iter)) {
 		ASSERTG (gwiter_index (&iter) == i);
@@ -9511,7 +9511,7 @@ void gianttogw (
 				// Process top word without sign extension, otherwise grab bits with sign extension.
 				// Special case zero bits as shift left 64 may be undefined.
 				bits = (gwiter_index (&iter) == limit - 1) ? 32 : gwiter_is_big_word (&iter) ? bits2 : bits1;
-				value = bits ? (accum << (64 - bits)) >> (64 - bits) : 0;
+				value = bits ? (int64_t) ((uint64_t) accum << (64 - bits)) >> (64 - bits) : 0;	// Shift unsigned, left-shifting a signed value can overflow
 				gwiter_set_fft_value (&iter, (int32_t) value);
 				accum = (accum - value) >> bits;
 				accumbits -= bits;
@@ -9731,7 +9731,7 @@ int gwtogiant (
 				if (err_code) return (err_code);
 				bits = gwdata->NUM_B_PER_SMALL_WORD;
 				if (gwiter_is_big_word (&iter)) bits++;
-				accum += ((int64_t) val) << accumbits;
+				accum += (int64_t) ((uint64_t) (int64_t) val << accumbits);	// val can be negative, so shift it unsigned
 				accumbits += bits;
 				gwiter_next (&iter);
 				// See if we have 32-bits to output
