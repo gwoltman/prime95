@@ -8955,6 +8955,7 @@ int ecm (
 /* Choose a default value for the second bound if none was specified */
 
 	memset (&ecmdata, 0, sizeof (ecmhandle));
+	filename[0] = 0;
 	ecmdata.thread_num = thread_num;
 	ecmdata.stage1_threads = get_worker_num_threads (thread_num, HYPERTHREAD_LL);
 	ecmdata.stage2_threads = ecmdata.stage1_threads + IniGetInt (INI_FILE, "Stage2ExtraThreads", 0);
@@ -12185,7 +12186,8 @@ no_more_curves:
 /* Free memory and return */
 
 	stop_reason = STOP_WORK_UNIT_COMPLETE;
-exit:	Dmultiple_map.clear ();
+exit:	if (stop_reason == STOP_WORK_UNIT_COMPLETE && filename[0]) releaseSaveFileName (thread_num, filename);	// Let other workers use this save file name
+	Dmultiple_map.clear ();
 	relp_set_map.clear ();
 	ecm_cleanup (&ecmdata);
 	free (str);
