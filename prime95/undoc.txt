@@ -356,6 +356,19 @@ of the Stage2RatioAdjust setting.  The Stage2RatioAdjust setting multiplies the 
 default estimate of stage 2 runtime so that the estimate of stage 2 runtime vs. stage 1
 runtime is hopefully more accurate leading to more optimal B2 bounds selection.
 
+For numbers up to 600,000 bits, ECM costs stage 2 using timings measured on the first curve
+to reach stage 2 (about a second of benchmarking).  These measured costs replace the formulas
+and the EcmStage2RatioAdjust setting above.  ECM chooses between the polynomial stage 2 and the
+EDS stage 2 by finding the optimal B2 for each and keeping the more efficient.  In prime.txt:
+	Stage2CostTimings=0 or 1	(default is 1)
+	Stage2CostDebug=0, 1, or 2	(default is 0)
+Stage2CostTimings=0 disables the timings and uses the formulas.  Stage2CostDebug=1 outputs the
+measured timings, each stage 2 type's optimal B2, and estimated vs. actual stage 2 costs for
+every curve.  Stage2CostDebug=2 also outputs a breakdown of where EDS stage 2 time went.
+To force a specific ECM stage 2 type (mainly for testing), in prime.txt:
+	ForceECMStage2Type=0, 1, or 2	(0 = prime pairing, 1 = polynomial, 2 = EDS)
+It is an error if the forced stage 2 type cannot be used.
+
 In P-1, P+1, and ECM stage 2 a pairing map is allocated for recording prime pairs.  The default
 maximum size for this map is 250MB.  Only very large B2 values need a map this large.
 You can change the maximum map size with this poorly named prime.txt entry:
