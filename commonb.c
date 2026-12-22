@@ -2858,6 +2858,40 @@ void calc_interval_adjustments (
 	*title_adjustment = *output_adjustment / (double) title_freq;
 }
 
+/* Rate-limit progress output.  Callers keep their usual iteration or transform count test and also call one of these routines. */
+/* Printing progress lines and changing titles hundreds of times a second on small numbers can slow the computation */
+/* considerably, so no output happens more often than MinOutputFrequency minutes (titles: that divided by TitleOutputFrequency). */
+/* If output is not yet due and last_count is not NULL, *last_count is set to count so that the clock is read again only */
+/* after another full count interval rather than on every call. */
+
+static int progress_due (
+	double	min_seconds,		/* Minimum seconds between outputs */
+	double	*last_time,		/* Time of the last output (0.0 = never) */
+	uint64_t *last_count,		/* Optional count baseline to advance when output is not yet due */
+	uint64_t count)			/* Current count */
+{
+	double	now;
+
+	if (min_seconds <= 0.0) return (TRUE);
+	now = getHighResTimer () / getHighResTimerFrequency ();
+	if (*last_time == 0.0 || now - *last_time >= min_seconds) {
+		*last_time = now;
+		return (TRUE);
+	}
+	if (last_count != NULL) *last_count = count;
+	return (FALSE);
+}
+
+int progress_output_due (double *last_time, uint64_t *last_count, uint64_t count)
+{
+	return (progress_due (MIN_PROGRESS_SECONDS, last_time, last_count, count));
+}
+
+int progress_title_due (double *last_time, uint64_t *last_count, uint64_t count)
+{
+	return (progress_due (MIN_TITLE_SECONDS, last_time, last_count, count));
+}
+
 /* Truncate a percentage to the requested number of digits. */
 /* Truncating prevents 99.5% from showing up as 100% complete. */
 
@@ -5634,6 +5668,7 @@ begin:	factor_found = 0;
 	while (test_bits > bits || continuation) {
 	    unsigned int end_bits;
 	    unsigned long iters, iters_r, iters_just_processed;
+	    double last_output_time = 0.0;	/* Time of the last progress line (MinOutputFrequency) */
 
 /* Advance one bit at a time to minimize wasted time looking for a second factor after a first factor is found. */
 /* 2022-03-17:  Changed from 2^50 to 2^60 for one-bit-at-a-time advancement.  The change to multi-threaded TF had the unintended */
@@ -5769,7 +5804,7 @@ begin:	factor_found = 0;
 			stop_reason = stopCheck (thread_num);
 			iters_just_processed = factorChunksProcessed (&facdata);
 			iters += iters_just_processed;
-			if (((iters * FACTOR_CHUNK_SIZE) >> 7) >= ITER_OUTPUT || first_iter_msg) {
+			if ((((iters * FACTOR_CHUNK_SIZE) >> 7) >= ITER_OUTPUT && progress_output_due (&last_output_time, NULL, 0)) || first_iter_msg) {
 				double	pct;
 				pct = trunc_percent (w->pct_complete);
 				if (first_iter_msg == 2) {
@@ -6675,6 +6710,7 @@ int prime (
 	int	maxerr_recovery_mode = 0;		/* Big roundoff err rerun */
 	double	last_maxerr = 0.0;
 	double	allowable_maxerr, output_adjustment, title_adjustment;
+	double	last_output_time = 0.0, last_title_time = 0.0;	/* Times of the last progress line and title (MinOutputFrequency) */
 	int	error_count_messages;
 
 /* Initialize */
@@ -7084,7 +7120,7 @@ begin:	gwinit (&lldata.gwdata);
 
 		actual_frequency = (int) (ITER_OUTPUT * title_adjustment);
 		if (actual_frequency < 1) actual_frequency = 1;
-		if (counter % actual_frequency == 0 || first_iter_msg) {
+		if ((counter % actual_frequency == 0 && progress_title_due (&last_title_time, NULL, 0)) || first_iter_msg) {
 			sprintf (buf, "%.*f%% of LL M%ld", (int) PRECISION, trunc_percent (w->pct_complete), p);
 			title (thread_num, buf);
 		}
@@ -7093,7 +7129,7 @@ begin:	gwinit (&lldata.gwdata);
 
 		actual_frequency = (int) (ITER_OUTPUT * output_adjustment);
 		if (actual_frequency < 1) actual_frequency = 1;
-		if (counter % actual_frequency == 0 || first_iter_msg) {
+		if ((counter % actual_frequency == 0 && progress_output_due (&last_output_time, NULL, 0)) || first_iter_msg) {
 			sprintf (buf, "Iteration: %ld / %ld [%.*f%%]", counter, p, (int) PRECISION, trunc_percent (w->pct_complete));
 			/* Append a short form total errors message */
 			if (error_count_messages == 1)
@@ -11964,6 +12000,7 @@ int prp (
 	int	maxerr_recovery_mode = 0;	/* Big roundoff err rerun */
 	double	last_maxerr = 0.0;
 	double	allowable_maxerr, output_adjustment, title_adjustment;
+	double	last_output_time = 0.0, last_title_time = 0.0;	/* Times of the last progress line and title (MinOutputFrequency) */
 	char	string_rep[80];
 	int	string_rep_truncated;
 	int	error_count_messages;
@@ -12963,7 +13000,7 @@ OutputStr (thread_num, "Iteration failed.\n");
 
 		actual_frequency = (int) (ITER_OUTPUT * title_adjustment);
 		if (actual_frequency < 1) actual_frequency = 1;
-		if (ps.counter % actual_frequency == 0 || first_iter_msg) {
+		if ((ps.counter % actual_frequency == 0 && progress_title_due (&last_title_time, NULL, 0)) || first_iter_msg) {
 			sprintf (buf, "%.*f%% of PRP %s", (int) PRECISION, trunc_percent (w->pct_complete), string_rep);
 			title (thread_num, buf);
 		}
@@ -12974,7 +13011,7 @@ OutputStr (thread_num, "Iteration failed.\n");
 		if (actual_frequency < 1) actual_frequency = 1;
 		if ((ps.counter % actual_frequency == 0 && ps.state != PRP_STATE_GERB_MID_BLOCK_MULT &&
 		     ps.state != PRP_STATE_GERB_END_BLOCK && ps.state != PRP_STATE_GERB_END_BLOCK_MULT &&
-		     ps.state != PRP_STATE_GERB_FINAL_MULT) || first_iter_msg) {
+		     ps.state != PRP_STATE_GERB_FINAL_MULT && progress_output_due (&last_output_time, NULL, 0)) || first_iter_msg) {
 			sprintf (buf, "Iteration: %ld / %ld [%.*f%%]",
 				 ps.counter, final_counter, (int) PRECISION, trunc_percent (w->pct_complete));
 			/* Append a short form total errors message */

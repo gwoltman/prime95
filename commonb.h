@@ -119,6 +119,8 @@ void makestr (unsigned long, unsigned long, unsigned long, char *);
 
 int exponent_near_fft_limit (gwhandle *gwdata);
 void calc_interval_adjustments (gwhandle *gwdata, double *output_adjustment, double *title_adjustment);
+int progress_output_due (double *last_time, uint64_t *last_count, uint64_t count);
+int progress_title_due (double *last_time, uint64_t *last_count, uint64_t count);
 double trunc_percent (double percent);
 int testSaveFilesFlag (int thread_num);
 int SleepFive (int thread_num);

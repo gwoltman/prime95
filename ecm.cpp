@@ -7196,6 +7196,7 @@ typedef struct {
 	uint64_t C_start;	/* Primes below this were done before this run (B1, or C_done from a save file) */
 	gwarray	main_acc;	/* Main loop per-thread accumulators (folded into gg when a save file is written) */
 	uint64_t last_output, last_title;	/* Transform counts at the last progress message and title */
+	double	limit_output_time, limit_title_time; /* Rate limiting (MinOutputFrequency): times of the last progress message and title */
 	double	last_output_time;		/* Time of the last progress message (or of the start of the main loop) */
 	double	output_adjustment, title_adjustment;
 	gwnum	seginv[64], segtmp[64], segtot[64];	/* Block inversion segment temporaries */
@@ -8051,13 +8052,15 @@ static int eds_main_progress (eds_ctx *ctx, int64_t done, int64_t total)
 	ecmdata->C_done = C_done;
 	ecmdata->w->pct_complete = (ecmdata->C > ecmdata->B) ? (double) (C_done - ecmdata->B) / (double) (ecmdata->C - ecmdata->B) : 1.0;
 
-	if (ITER_OUTPUT != 999999999 && gw_get_fft_count (gwdata) >= ctx->last_title + 2 * ITER_OUTPUT * ctx->title_adjustment) {
+	if (ITER_OUTPUT != 999999999 && gw_get_fft_count (gwdata) >= ctx->last_title + 2 * ITER_OUTPUT * ctx->title_adjustment &&
+	    progress_title_due (&ctx->limit_title_time, &ctx->last_title, gw_get_fft_count (gwdata))) {
 		char	buf[200];
 		sprintf (buf, "%.*f%% of %s ECM curve %" PRIu32 " stage 2 (EDS)", (int) PRECISION, trunc_percent (ecmdata->w->pct_complete), ecmdata->N_short_string_rep, ecmdata->curve);
 		title (thread_num, buf);
 		ctx->last_title = gw_get_fft_count (gwdata);
 	}
-	if (ITER_OUTPUT != 999999999 && gw_get_fft_count (gwdata) >= ctx->last_output + 2 * ITER_OUTPUT * ctx->output_adjustment) {
+	if (ITER_OUTPUT != 999999999 && gw_get_fft_count (gwdata) >= ctx->last_output + 2 * ITER_OUTPUT * ctx->output_adjustment &&
+	    progress_output_due (&ctx->limit_output_time, &ctx->last_output, gw_get_fft_count (gwdata))) {
 		char	buf[200];
 		double	now = hr_seconds ();
 		sprintf (buf, "%s curve %" PRIu32 " stage 2 at B2=%" PRIu64 " [%.*f%%].  Time: %.3f sec.\n",
@@ -8520,6 +8523,7 @@ int ecm_eds_stage2 (
 		int64_t	x0main = M + m0 * D;
 		calc_interval_adjustments (gwdata, &ctx.output_adjustment, &ctx.title_adjustment);
 		ctx.last_output = ctx.last_title = gw_get_fft_count (gwdata);
+		ctx.limit_output_time = ctx.limit_title_time = 0.0;
 		ctx.last_output_time = hr_seconds ();
 		if (IniGetInt (INI_FILE, "Stage2CostDebug", 0)) eds_debug_parts (&ctx, "init", ecmdata->act.init_end - ecmdata->act.start, 0.0, 0);
 		memset (ctx.ptime, 0, sizeof (ctx.ptime)); memset (ctx.pcalls, 0, sizeof (ctx.pcalls)); memset (ctx.punits, 0, sizeof (ctx.punits));
@@ -8929,6 +8933,7 @@ int ecm (
 {
 	ecmhandle ecmdata;
 	uint64_t next_prime, last_output, last_output_t, dictionary_memory;
+	double	last_output_time = 0.0, last_title_time = 0.0;	/* Times of the last progress line and title (MinOutputFrequency) */
 	double	one_over_B, output_adjustment, title_adjustment;
 	double	base_pct_complete, one_relp_pct;
 	int	i;
@@ -9602,7 +9607,8 @@ restart1:
 /* Output the title every so often */
 
 			if (first_iter_msg ||
-			    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&ecmdata.gwdata) >= last_output_t + 2 * ITER_OUTPUT * title_adjustment)) {
+			    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&ecmdata.gwdata) >= last_output_t + 2 * ITER_OUTPUT * title_adjustment &&
+			     progress_title_due (&last_title_time, &last_output_t, gw_get_fft_count (&ecmdata.gwdata)))) {
 				sprintf (buf, "%.*f%% of %s ECM curve %" PRIu32 " stage 1",
 					 (int) PRECISION, trunc_percent (w->pct_complete), ecmdata.N_short_string_rep, ecmdata.curve);
 				title (thread_num, buf);
@@ -9612,7 +9618,8 @@ restart1:
 /* Print a message every so often */
 
 			if (first_iter_msg ||
-			    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&ecmdata.gwdata) >= last_output + 2 * ITER_OUTPUT * output_adjustment)) {
+			    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&ecmdata.gwdata) >= last_output + 2 * ITER_OUTPUT * output_adjustment &&
+			     progress_output_due (&last_output_time, &last_output, gw_get_fft_count (&ecmdata.gwdata)))) {
 				sprintf (buf, "%s curve %" PRIu32 " stage 1 at prime %" PRIu64 " [%.*f%%].",
 					 ecmdata.N_short_string_rep, ecmdata.curve, ecmdata.stage1_prime, (int) PRECISION, trunc_percent (w->pct_complete));
 				end_timer (timers, 0);
@@ -9739,7 +9746,8 @@ restart1:
 /* Output the title every so often */
 
 				if (first_iter_msg ||
-				    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&ecmdata.gwdata) >= last_output_t + 2 * ITER_OUTPUT * title_adjustment)) {
+				    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&ecmdata.gwdata) >= last_output_t + 2 * ITER_OUTPUT * title_adjustment &&
+				     progress_title_due (&last_title_time, &last_output_t, gw_get_fft_count (&ecmdata.gwdata)))) {
 					sprintf (buf, "%.*f%% of %s ECM curve %" PRIu32 " stage 1",
 						 (int) PRECISION, trunc_percent (w->pct_complete), ecmdata.N_short_string_rep, ecmdata.curve);
 					title (thread_num, buf);
@@ -9749,7 +9757,8 @@ restart1:
 /* Print a message every so often */
 
 				if (first_iter_msg ||
-				    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&ecmdata.gwdata) >= last_output + 2 * ITER_OUTPUT * output_adjustment)) {
+				    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&ecmdata.gwdata) >= last_output + 2 * ITER_OUTPUT * output_adjustment &&
+				     progress_output_due (&last_output_time, &last_output, gw_get_fft_count (&ecmdata.gwdata)))) {
 					sprintf (buf, "%s curve %" PRIu32 " stage 1 at exponent bit %" PRIu32 " [%.*f%%].",
 						 ecmdata.N_short_string_rep, ecmdata.curve, ecmdata.stage1_bitnum,
 						 (int) PRECISION, trunc_percent (w->pct_complete));
@@ -10897,7 +10906,8 @@ ecm_pairing:
 /* Output the title every so often */
 
 		if (first_iter_msg ||
-		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&ecmdata.gwdata) >= last_output_t + 2 * ITER_OUTPUT * title_adjustment)) {
+		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&ecmdata.gwdata) >= last_output_t + 2 * ITER_OUTPUT * title_adjustment &&
+		     progress_title_due (&last_title_time, &last_output_t, gw_get_fft_count (&ecmdata.gwdata)))) {
 			sprintf (buf, "%.*f%% of %s ECM curve %" PRIu32 " stage 2 (using %uMB)",
 				 (int) PRECISION, trunc_percent (w->pct_complete), ecmdata.N_short_string_rep, ecmdata.curve, memused);
 			title (thread_num, buf);
@@ -10907,7 +10917,8 @@ ecm_pairing:
 /* Print a message every so often */
 
 		if (first_iter_msg ||
-		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&ecmdata.gwdata) >= last_output + 2 * ITER_OUTPUT * output_adjustment)) {
+		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&ecmdata.gwdata) >= last_output + 2 * ITER_OUTPUT * output_adjustment &&
+		     progress_output_due (&last_output_time, &last_output, gw_get_fft_count (&ecmdata.gwdata)))) {
 			sprintf (buf, "%s curve %" PRIu32 " stage 2 at B2=%" PRIu64 " [%.*f%%].",
 				 ecmdata.N_short_string_rep, ecmdata.curve, ecmdata.B2_start + ecmdata.Dsection * ecmdata.D + ecmdata.D / 2,
 				 (int) PRECISION, trunc_percent (w->pct_complete));
@@ -11644,7 +11655,8 @@ OutputStr (thread_num, buf); gw_clear_maxerr (&ecmdata.gwdata);}
 //GW: The * 3 is a total guess to compensate for time spent in polymult
 #define ITER_FUDGE 3
 		if (first_iter_msg ||
-		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&ecmdata.gwdata) * ITER_FUDGE >= last_output_t + 2 * ITER_OUTPUT * title_adjustment)) {
+		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&ecmdata.gwdata) * ITER_FUDGE >= last_output_t + 2 * ITER_OUTPUT * title_adjustment &&
+		     progress_title_due (&last_title_time, &last_output_t, gw_get_fft_count (&ecmdata.gwdata) * ITER_FUDGE))) {
 			sprintf (buf, "%.*f%% of %s ECM stage 2 (using %uMB)",
 				 (int) PRECISION, trunc_percent (w->pct_complete), ecmdata.N_short_string_rep, memused);
 			title (thread_num, buf);
@@ -11654,7 +11666,8 @@ OutputStr (thread_num, buf); gw_clear_maxerr (&ecmdata.gwdata);}
 /* Write out a message every now and then */
 
 		if (first_iter_msg ||
-		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&ecmdata.gwdata) * ITER_FUDGE >= last_output + 2 * ITER_OUTPUT * output_adjustment)) {
+		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&ecmdata.gwdata) * ITER_FUDGE >= last_output + 2 * ITER_OUTPUT * output_adjustment &&
+		     progress_output_due (&last_output_time, &last_output, gw_get_fft_count (&ecmdata.gwdata) * ITER_FUDGE))) {
 			sprintf (buf, "%s curve %" PRIu32 " stage 2 at B2=%" PRIu64 " [%.*f%%]",
 				 ecmdata.N_short_string_rep, ecmdata.curve, ecmdata.B2_start + ecmdata.Dsection * ecmdata.D,
 				 (int) PRECISION, trunc_percent (w->pct_complete));
@@ -13883,6 +13896,7 @@ int pminus1 (
 	int	pminus1_base, res, stop_reason, saving, near_fft_limit, echk;
 	double	one_over_len, one_over_B, base_pct_complete, one_relp_pct;
 	uint64_t last_output, last_output_t, last_output_r;
+	double	last_output_time = 0.0, last_title_time = 0.0;	/* Times of the last progress line and title (MinOutputFrequency) */
 	double	allowable_maxerr, output_adjustment, title_adjustment;
 	int	first_iter_msg;
 	int	msglen;
@@ -14235,7 +14249,8 @@ restart0:
 /* Output the title every so often */
 
 		if (first_iter_msg ||
-		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&pm1data.gwdata) >= last_output_t + 2 * ITER_OUTPUT * title_adjustment)) {
+		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&pm1data.gwdata) >= last_output_t + 2 * ITER_OUTPUT * title_adjustment &&
+		     progress_title_due (&last_title_time, &last_output_t, gw_get_fft_count (&pm1data.gwdata)))) {
 			sprintf (buf, "%.*f%% of %s P-1 stage 1",
 				 (int) PRECISION, trunc_percent (w->pct_complete), gwmodulo_as_string (&pm1data.gwdata));
 			title (thread_num, buf);
@@ -14245,7 +14260,8 @@ restart0:
 /* Every N squarings, output a progress report */
 
 		if (first_iter_msg ||
-		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&pm1data.gwdata) >= last_output + 2 * ITER_OUTPUT * output_adjustment)) {
+		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&pm1data.gwdata) >= last_output + 2 * ITER_OUTPUT * output_adjustment &&
+		     progress_output_due (&last_output_time, &last_output, gw_get_fft_count (&pm1data.gwdata)))) {
 			sprintf (buf, "%s stage 1 is %.*f%% complete.",
 				 gwmodulo_as_string (&pm1data.gwdata), (int) PRECISION, trunc_percent (w->pct_complete));
 			end_timer (timers, 0);
@@ -14347,7 +14363,8 @@ restart1:
 /* Output the title every so often */
 
 		if (first_iter_msg ||
-		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&pm1data.gwdata) >= last_output_t + 2 * ITER_OUTPUT * title_adjustment)) {
+		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&pm1data.gwdata) >= last_output_t + 2 * ITER_OUTPUT * title_adjustment &&
+		     progress_title_due (&last_title_time, &last_output_t, gw_get_fft_count (&pm1data.gwdata)))) {
 			sprintf (buf, "%.*f%% of %s P-1 stage 1",
 				 (int) PRECISION, trunc_percent (w->pct_complete), gwmodulo_as_string (&pm1data.gwdata));
 			title (thread_num, buf);
@@ -14357,7 +14374,8 @@ restart1:
 /* Every N squarings, output a progress report */
 
 		if (first_iter_msg ||
-		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&pm1data.gwdata) >= last_output + 2 * ITER_OUTPUT * output_adjustment)) {
+		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&pm1data.gwdata) >= last_output + 2 * ITER_OUTPUT * output_adjustment &&
+		     progress_output_due (&last_output_time, &last_output, gw_get_fft_count (&pm1data.gwdata)))) {
 			sprintf (buf, "%s stage 1 is %.*f%% complete.",
 				 gwmodulo_as_string (&pm1data.gwdata), (int) PRECISION, trunc_percent (w->pct_complete));
 			end_timer (timers, 0);
@@ -15232,7 +15250,8 @@ OutputStr (thread_num, buf); }
 /* Output the title every so often */
 
 		if (first_iter_msg ||
-		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&pm1data.gwdata) >= last_output_t + 2 * ITER_OUTPUT * title_adjustment)) {
+		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&pm1data.gwdata) >= last_output_t + 2 * ITER_OUTPUT * title_adjustment &&
+		     progress_title_due (&last_title_time, &last_output_t, gw_get_fft_count (&pm1data.gwdata)))) {
 			sprintf (buf, "%.*f%% of %s P-1 stage 2 (using %uMB)",
 				 (int) PRECISION, trunc_percent (w->pct_complete), gwmodulo_as_string (&pm1data.gwdata), memused);
 			title (thread_num, buf);
@@ -15242,7 +15261,8 @@ OutputStr (thread_num, buf); }
 /* Write out a message every now and then */
 
 		if (first_iter_msg ||
-		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&pm1data.gwdata) >= last_output + 2 * ITER_OUTPUT * output_adjustment)) {
+		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&pm1data.gwdata) >= last_output + 2 * ITER_OUTPUT * output_adjustment &&
+		     progress_output_due (&last_output_time, &last_output, gw_get_fft_count (&pm1data.gwdata)))) {
 			sprintf (buf, "%s stage 2 is %.*f%% complete.",
 				 gwmodulo_as_string (&pm1data.gwdata), (int) PRECISION, trunc_percent (w->pct_complete));
 			end_timer (timers, 0);
@@ -15815,7 +15835,8 @@ OutputStr (thread_num, buf); gw_clear_maxerr (&pm1data.gwdata);}
 //GW: The * 3 is a total guess to compensate for time spent in polymult
 #define ITER_FUDGE 3
 		if (first_iter_msg ||
-		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&pm1data.gwdata) * ITER_FUDGE >= last_output_t + 2 * ITER_OUTPUT * title_adjustment)) {
+		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&pm1data.gwdata) * ITER_FUDGE >= last_output_t + 2 * ITER_OUTPUT * title_adjustment &&
+		     progress_title_due (&last_title_time, &last_output_t, gw_get_fft_count (&pm1data.gwdata) * ITER_FUDGE))) {
 			sprintf (buf, "%.*f%% of %s P-1 stage 2 (using %uMB)",
 				 (int) PRECISION, trunc_percent (w->pct_complete), gwmodulo_as_string (&pm1data.gwdata), memused);
 			title (thread_num, buf);
@@ -15825,7 +15846,8 @@ OutputStr (thread_num, buf); gw_clear_maxerr (&pm1data.gwdata);}
 /* Write out a message every now and then */
 
 		if (first_iter_msg ||
-		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&pm1data.gwdata) * ITER_FUDGE >= last_output + 2 * ITER_OUTPUT * output_adjustment)) {
+		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&pm1data.gwdata) * ITER_FUDGE >= last_output + 2 * ITER_OUTPUT * output_adjustment &&
+		     progress_output_due (&last_output_time, &last_output, gw_get_fft_count (&pm1data.gwdata) * ITER_FUDGE))) {
 			sprintf (buf, "%s stage 2 at B2=%" PRIu64 " [%.*f%%]",
 				 gwmodulo_as_string (&pm1data.gwdata), pm1data.B2_start + pm1data.Dsection * pm1data.D,
 				 (int) PRECISION, trunc_percent (w->pct_complete));
@@ -18169,6 +18191,7 @@ int pplus1 (
 	uint64_t sieve_start, next_prime;
 	double	one_over_B, base_pct_complete, one_relp_pct;
 	uint64_t last_output, last_output_t, last_output_r;
+	double	last_output_time = 0.0, last_title_time = 0.0;	/* Times of the last progress line and title (MinOutputFrequency) */
 	double	allowable_maxerr, output_adjustment, title_adjustment;
 	int	maxerr_restart_count = 0;
 	unsigned long maxerr_fftlen = 0;
@@ -18525,7 +18548,8 @@ restart1:
 /* Output the title every so often */
 
 		if (first_iter_msg ||
-		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&pp1data.gwdata) >= last_output_t + 2 * ITER_OUTPUT * title_adjustment)) {
+		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&pp1data.gwdata) >= last_output_t + 2 * ITER_OUTPUT * title_adjustment &&
+		     progress_title_due (&last_title_time, &last_output_t, gw_get_fft_count (&pp1data.gwdata)))) {
 			sprintf (buf, "%.*f%% of %s P+1 stage 1",
 				 (int) PRECISION, trunc_percent (w->pct_complete), gwmodulo_as_string (&pp1data.gwdata));
 			title (thread_num, buf);
@@ -18535,7 +18559,8 @@ restart1:
 /* Every N squarings, output a progress report */
 
 		if (first_iter_msg ||
-		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&pp1data.gwdata) >= last_output + 2 * ITER_OUTPUT * output_adjustment)) {
+		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&pp1data.gwdata) >= last_output + 2 * ITER_OUTPUT * output_adjustment &&
+		     progress_output_due (&last_output_time, &last_output, gw_get_fft_count (&pp1data.gwdata)))) {
 			sprintf (buf, "%s stage 1 is %.*f%% complete.",
 				 gwmodulo_as_string (&pp1data.gwdata), (int) PRECISION, trunc_percent (w->pct_complete));
 			end_timer (timers, 0);
@@ -19355,7 +19380,8 @@ OutputStr (thread_num, buf); }
 /* Output the title every so often */
 
 		if (first_iter_msg ||
-		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&pp1data.gwdata) >= last_output_t + 2 * ITER_OUTPUT * title_adjustment)) {
+		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&pp1data.gwdata) >= last_output_t + 2 * ITER_OUTPUT * title_adjustment &&
+		     progress_title_due (&last_title_time, &last_output_t, gw_get_fft_count (&pp1data.gwdata)))) {
 			sprintf (buf, "%.*f%% of %s P+1 stage 2 (using %uMB)",
 				 (int) PRECISION, trunc_percent (w->pct_complete), gwmodulo_as_string (&pp1data.gwdata), memused);
 			title (thread_num, buf);
@@ -19365,7 +19391,8 @@ OutputStr (thread_num, buf); }
 /* Write out a message every now and then */
 
 		if (first_iter_msg ||
-		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&pp1data.gwdata) >= last_output + 2 * ITER_OUTPUT * output_adjustment)) {
+		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&pp1data.gwdata) >= last_output + 2 * ITER_OUTPUT * output_adjustment &&
+		     progress_output_due (&last_output_time, &last_output, gw_get_fft_count (&pp1data.gwdata)))) {
 			sprintf (buf, "%s stage 2 is %.*f%% complete.",
 				 gwmodulo_as_string (&pp1data.gwdata), (int) PRECISION, trunc_percent (w->pct_complete));
 			end_timer (timers, 0);
@@ -19916,7 +19943,8 @@ OutputStr (thread_num, buf); gw_clear_maxerr (&pp1data.gwdata);}
 
 #define ITER_FUDGE 3
 		if (first_iter_msg ||
-		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&pp1data.gwdata) * ITER_FUDGE >= last_output_t + 2 * ITER_OUTPUT * title_adjustment)) {
+		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&pp1data.gwdata) * ITER_FUDGE >= last_output_t + 2 * ITER_OUTPUT * title_adjustment &&
+		     progress_title_due (&last_title_time, &last_output_t, gw_get_fft_count (&pp1data.gwdata) * ITER_FUDGE))) {
 			sprintf (buf, "%.*f%% of %s P+1 stage 2 (using %uMB)",
 				 (int) PRECISION, trunc_percent (w->pct_complete), gwmodulo_as_string (&pp1data.gwdata), memused);
 			title (thread_num, buf);
@@ -19926,7 +19954,8 @@ OutputStr (thread_num, buf); gw_clear_maxerr (&pp1data.gwdata);}
 /* Write out a message every now and then */
 
 		if (first_iter_msg ||
-		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&pp1data.gwdata) * ITER_FUDGE >= last_output + 2 * ITER_OUTPUT * output_adjustment)) {
+		    (ITER_OUTPUT != 999999999 && gw_get_fft_count (&pp1data.gwdata) * ITER_FUDGE >= last_output + 2 * ITER_OUTPUT * output_adjustment &&
+		     progress_output_due (&last_output_time, &last_output, gw_get_fft_count (&pp1data.gwdata) * ITER_FUDGE))) {
 			sprintf (buf, "%s stage 2 at B2=%" PRIu64 " [%.*f%%]",
 				 gwmodulo_as_string (&pp1data.gwdata), pp1data.B2_start + pp1data.Dsection * pp1data.D,
 				 (int) PRECISION, trunc_percent (w->pct_complete));

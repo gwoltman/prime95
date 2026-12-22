@@ -236,6 +236,7 @@ int cert (
 	char	filename[32];
 	char	buf[1000], JSONbuf[4000], fft_desc[200];
 	double	allowable_maxerr, output_adjustment, title_adjustment;
+	double	last_output_time = 0.0, last_title_time = 0.0;	/* Times of the last progress line and title (MinOutputFrequency) */
 	char	string_rep[80];
 	int	error_count_messages;
 	hash256_t hash;
@@ -652,7 +653,7 @@ begin:	memset (&cs, 0, sizeof (cs));
 
 		actual_frequency = (int) (ITER_OUTPUT * title_adjustment);
 		if (actual_frequency < 1) actual_frequency = 1;
-		if (cs.counter % actual_frequency == 0 || first_iter_msg) {
+		if ((cs.counter % actual_frequency == 0 && progress_title_due (&last_title_time, NULL, 0)) || first_iter_msg) {
 			sprintf (buf, "%.*f%% of cert %s", (int) PRECISION, trunc_percent (w->pct_complete), string_rep);
 			title (thread_num, buf);
 		}
@@ -663,7 +664,7 @@ begin:	memset (&cs, 0, sizeof (cs));
 		if (actual_frequency < 1) actual_frequency = 1;
 		if ((cs.counter % actual_frequency == 0 && cs.state != PRP_STATE_GERB_MID_BLOCK_MULT &&
 		     cs.state != PRP_STATE_GERB_END_BLOCK && cs.state != PRP_STATE_GERB_END_BLOCK_MULT &&
-		     cs.state != PRP_STATE_GERB_FINAL_MULT) || first_iter_msg) {
+		     cs.state != PRP_STATE_GERB_FINAL_MULT && progress_output_due (&last_output_time, NULL, 0)) || first_iter_msg) {
 			sprintf (buf, "Iteration: %ld / %ld [%.*f%%]",
 				 cs.counter, (long) w->cert_squarings, (int) PRECISION, trunc_percent (w->pct_complete));
 			/* Append a short form total errors message */

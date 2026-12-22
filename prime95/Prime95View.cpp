@@ -57,6 +57,7 @@ CPrime95View::CPrime95View()
 
 	BaseTitle[0] = 0;
 	Title[0] = 0;
+	TitlePending = FALSE;
 	for (i = 0; i < MAX_VIEW_LINES; i++) Lines[i] = LineData[i];
 	NumLines = 0;
 	MaxLineSize = 0;
@@ -279,6 +280,10 @@ void CPrime95View::OnTitle ()
 	CPrime95App* pApp = (CPrime95App *) AfxGetApp();
 static	int	was_iconic = TRUE;
 
+// Clear the pending flag first so that a title change from here on posts a new message
+
+	InterlockedExchange (&TitlePending, FALSE);
+
 // Ignore changes while exiting
 
 	if (EXIT_IN_PROGRESS) return;
@@ -369,7 +374,7 @@ void CPrime95View::base_title (
 	const char *str)
 {
 	strcpy (BaseTitle, str);
-	PostMessage (WM_COMMAND, USR_TITLE, 0);
+	if (!InterlockedExchange (&TitlePending, TRUE)) PostMessage (WM_COMMAND, USR_TITLE, 0);
 }
 
 /* Put a title on the MDI window */
@@ -420,7 +425,9 @@ void CPrime95View::title (
 	const char *str)
 {
 	strcpy (Title, str);
-	PostMessage (WM_COMMAND, USR_TITLE, 0);
+	// Post only if no title message is pending.  The pending message will display this latest title.  Without this a
+	// worker changing its title rapidly floods the GUI thread with messages, each rebuilding the window and tray icon text.
+	if (!InterlockedExchange (&TitlePending, TRUE)) PostMessage (WM_COMMAND, USR_TITLE, 0);
 }
 
 /* Change the Icon for an MDI window */

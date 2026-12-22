@@ -172,6 +172,8 @@ extern int CLASSIC_OUTPUT;		/* LL and PRP output to worker windows should use th
 extern int OUTPUT_ROUNDOFF;		/* LL and PRP output to worker windows shound include the roundoff error */
 extern unsigned long volatile ITER_OUTPUT;/* Iterations between outputs */
 extern unsigned long volatile ITER_OUTPUT_RES;/* Iterations between results file outputs */
+extern double volatile MIN_PROGRESS_SECONDS;/* Minimum seconds between progress lines (MinOutputFrequency) */
+extern double volatile MIN_TITLE_SECONDS;/* Minimum seconds between title updates */
 extern unsigned long volatile DISK_WRITE_TIME;
 					/* Number of minutes between writing */
 					/* intermediate results to disk */

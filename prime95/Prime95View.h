@@ -40,6 +40,7 @@ public:
 protected:
 	char	BaseTitle[80];		// Base Title (prefix) of MDI window
 	char	Title[80];		// Title of MDI window
+	volatile LONG TitlePending;	// TRUE while a USR_TITLE message is posted but not yet handled
 	char	LineData[MAX_VIEW_LINES][200]; // Data area for lines of text
 	char	*Lines[MAX_VIEW_LINES];	// Pointers to lines of text
 	int	NumLines;		// Number of text lines we have

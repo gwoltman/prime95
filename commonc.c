@@ -48,6 +48,8 @@ int	CLASSIC_OUTPUT = 0;
 int	OUTPUT_ROUNDOFF = 0;
 unsigned long volatile ITER_OUTPUT = 0;
 unsigned long volatile ITER_OUTPUT_RES = 999999999;
+double volatile MIN_PROGRESS_SECONDS = 60.0;
+double volatile MIN_TITLE_SECONDS = 60.0;
 unsigned long volatile DISK_WRITE_TIME = 30;
 unsigned long volatile JACOBI_TIME = 12; /* Run a Jacobi test every 12 hours */
 unsigned int MODEM_RETRY_TIME = 2;
@@ -1799,6 +1801,13 @@ int readIniFiles (void)
 	ITER_OUTPUT = IniGetInt (INI_FILE, "OutputIterations", 10000);
 	if (ITER_OUTPUT > 999999999) ITER_OUTPUT = 999999999;
 	if (ITER_OUTPUT <= 0) ITER_OUTPUT = 1;
+	MIN_PROGRESS_SECONDS = IniGetFloat (INI_FILE, "MinOutputFrequency", 1.0) * 60.0;
+	if (MIN_PROGRESS_SECONDS < 0.0) MIN_PROGRESS_SECONDS = 0.0;
+	{	// Titles honor TitleOutputFrequency's divisor so that they can still update more often than progress lines
+		int	title_freq = IniGetInt (INI_FILE, "TitleOutputFrequency", 1);
+		if (title_freq < 1) title_freq = 1;
+		MIN_TITLE_SECONDS = MIN_PROGRESS_SECONDS / (double) title_freq;
+	}
 	ITER_OUTPUT_RES = IniGetInt (INI_FILE, "ResultsFileIterations", 999999999);
 	if (ITER_OUTPUT_RES > 999999999) ITER_OUTPUT_RES = 999999999;
 	if (ITER_OUTPUT_RES < 1000) ITER_OUTPUT_RES = 1000;
