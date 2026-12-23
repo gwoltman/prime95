@@ -10501,6 +10501,7 @@ struct prp_state {
 	int	proof_power_mult;	/* Run the proof power multiple times to simulate a higher power */
 	int	hashlen;		/* Size (in bits) of proof hashes.  Must be between 32 and 64 inclusive */
 #define MAX_PROOF_POWER	21		/* Largest proof power generateProofFile can handle */
+#define MIN_FALLBACK_PROOF_POWER 4	/* Smallest proof power to fall back to when an interim residue is bad */
 	int	isProbablePrime;	/* True is PRP test found a probable prime */
 	int	have_res2048;		/* True if a 2048-bit residue is available */
 	char	residues_filename[500];	/* Filename for the proof interim residues */
@@ -10510,6 +10511,7 @@ struct prp_state {
 	int	num_emergency_allocs;	/* Number of emergency proof residues in memory */
 	char	**emergency_allocs;	/* Array of emergency memory allocs */
 	int	first_emergency_residue_number; /* Residue number of first entry in emergency_allocs */
+	int	bad_residue_number;	/* Residue number of the last interim residue that failed its MD5 check (0 = none) */
 	char	res2048[513];		/* 2048-bit residue at end of PRP test */
 	char	res64[17];		/* 64-bit residue at end of PRP test */
 };
@@ -10815,7 +10817,10 @@ int readResidue (			/* Returns TRUE if successful, FALSE for failure that might 
 			}
 			md5_digest_buffer (actual_MD5, array, ps->residue_size);
 			if (memcmp (expected_MD5, actual_MD5, 16) != 0) {
-				OutputBoth (ps->thread_num, "MD5 error reading PRP proof interim residues file.\n");
+				char	buf[200];
+				sprintf (buf, "MD5 error reading PRP proof interim residue #%d.\n", residue_number);
+				OutputBoth (ps->thread_num, buf);
+				ps->bad_residue_number = residue_number;
 				free (array);
 				return (-1);
 			}
@@ -11004,6 +11009,7 @@ int generateProofFile (
 	char	proof_hash[33])		/* Returned MD5 hash of the entire proof file */
 {
 	int	proofgen_waits;
+	int	power;			/* Power of the proof we are generating.  Less than ps->proof_power if an interim residue is bad. */
 	char	buf[512], filename[32], proof_filename[500], tmp_proof_filename[504];
 
 // Mihai's explanation for how a proof construction works for proof power N:
@@ -11018,6 +11024,15 @@ int generateProofFile (
 //		M0 = residue[topK/2]
 //		M1 = residue[topK/4]^h0 * residue[3*topK/4].
 //		M2 = r[topK/8]^(h1*h0) * r[3*topK/8]^h0 * r[5*topK/8]^h1 * r[7*topK/8], etc.
+//
+// A power P proof uses only the residues whose number (1 to 2^N) is a multiple of 2^(N-P).  proofResidueIteration halves the squaring count
+// the same way for every power, so those residues sit at exactly the iterations a power P test would have saved.  Thus if an interim residue
+// fails its MD5 check, we can still generate a lower power proof that does not need the bad residue.  Residue number b is needed by every
+// power above N-1-v2(b), where v2(b) is the number of trailing zero bits in b.  Odd numbered residues (half of them) cost one proof power.
+// Residues are still read using their power N residue numbers.  Only the loop count, header, and proof size change.
+
+	power = ps->proof_power;
+	ps->bad_residue_number = 0;
 
 // Get the maximum number of 5 minute waits trying to generate the proof file.
 // We must store the current counter in the INI file when our loop is interrupted by a stop_reason.
@@ -11092,8 +11107,8 @@ int generateProofFile (
 // NUMBER=M216091\n
 
 		sprintf (buf, "PRP PROOF\nVERSION=%d\nHASHSIZE=%d\n", ps->proof_version, ps->hashlen);
-		if (ps->proof_power_mult == 1) sprintf (buf+strlen(buf), "POWER=%d\n", ps->proof_power);
-		else sprintf (buf+strlen(buf), "POWER=%dx%d\n", ps->proof_power, ps->proof_power_mult);
+		if (ps->proof_power_mult == 1) sprintf (buf+strlen(buf), "POWER=%d\n", power);
+		else sprintf (buf+strlen(buf), "POWER=%dx%d\n", power, ps->proof_power_mult);
 		if (ps->prp_base != 3) sprintf (buf+strlen(buf), "BASE=%u\n", ps->prp_base);
 		if (_write (fdout, buf, (unsigned int) strlen (buf)) != (int) strlen (buf)) {
 			OutputBoth (ps->thread_num, "Error writing proof file header.\n");
@@ -11137,7 +11152,7 @@ int generateProofFile (
 
 		// Use current proof file size to determine how many partial proofs have been completely written to the proof file
 		proof_file_size = _lseeki64 (fdout, 0, SEEK_END);
-		proof_residues_size = (ps->proof_power + 1) * ps->residue_size;
+		proof_residues_size = (power + 1) * ps->residue_size;
 		int proofs_written = (int) ((proof_file_size - proof_header_size) / proof_residues_size);
 
 		// If this proof has already been completely written to the proof file, then we don't need to write this full or partial proof
@@ -11194,7 +11209,7 @@ int generateProofFile (
 //	M1 = residue[topK/4]^h0 * residue[3*topK/4].
 //	M2 = r[topK/8]^(h1*h0) * r[3*topK/8]^h0 * r[5*topK/8]^h1 * r[7*topK/8], etc.
 
-		for (i = 0, prevh = &rooth; i < ps->proof_power - 1; i++, prevh = &thish) {
+		for (i = 0, prevh = &rooth; i < power - 1; i++, prevh = &thish) {
 			if (!hash (gwdata, prevh, M, &thish)) {
 				OutputBoth (ps->thread_num, "Error computing proof file hash.\n");
 				goto pfail;
@@ -11249,8 +11264,11 @@ int generateProofFile (
 // Cleanup after a proof failure, close and delete/truncate proof file
 
 pfail_wont_get_better:
-		if (proofgen_waits > 2) proofgen_waits = 2;
-pfail:		if (fd >= 0) _close (fd);
+		rc = -1;
+		goto pfail_cleanup;
+pfail:		rc = FALSE;
+pfail_cleanup:
+		if (fd >= 0) _close (fd);
 		if (fdout >= 0) {
 			// Discard what this attempt wrote.  If we failed before positioning the file we wrote nothing but the header, and the
 			// file may hold earlier partial proofs (or a complete proof) whose interim residues are gone -- leave it untouched.
@@ -11260,6 +11278,22 @@ pfail:		if (fd >= 0) _close (fd);
 		}
 		if (M != NULL) gwfree (gwdata, M);
 
+// If an interim residue failed its MD5 check, try again right away with the largest proof power that does not need the bad residue.
+// The rarely used proof power multiplier writes several partial proofs that must all have the same power, so we do not try this there.
+
+		if (rc < 0 && ps->bad_residue_number && ps->proof_power_mult == 1) {
+			int	b, new_power;
+			for (b = ps->bad_residue_number, new_power = ps->proof_power - 1; (b & 1) == 0; b >>= 1) new_power--;
+			ps->bad_residue_number = 0;
+			if (new_power < power && new_power >= MIN_FALLBACK_PROOF_POWER) {
+				sprintf (buf, "Generating a power %d proof that does not need the bad interim residue.\n", new_power);
+				OutputBoth (ps->thread_num, buf);
+				power = new_power;
+				continue;
+			}
+		}
+		if (rc < 0 && proofgen_waits > 2) proofgen_waits = 2;	// Failures that won't get better do not deserve 48 hours of waiting
+
 // Test 5 minute counter.  We hope that errors are due to a disk full or disk offline situation, which could resolve itself
 // over 48 hours.  We really, really do not want to give up on generating this proof!
 
@@ -11268,6 +11302,7 @@ pfail:		if (fd >= 0) _close (fd);
 			OutputBoth (ps->thread_num, "Proof generation failed.\n");
 			ps->proof_power = 0;		// Clear proof power so that JSON will report no proof file generated
 			_unlink (ps->residues_filename);
+			_unlink (tmp_proof_filename);	// No proof will be generated, so any header or earlier partial proofs are useless
 			break;
 		}
 
@@ -11285,6 +11320,7 @@ pfail:		if (fd >= 0) _close (fd);
 // rename proof file (we used a temp file so that proof uploader thread does not see partial proof files).  Delete the large interim residues file
 
 	if (ps->proof_power) {
+		ps->proof_power = power;	// Report the power of the proof we actually generated
 		if (proof_number == ps->proof_power_mult) {
 			unsigned long verify_cost = divide_rounding_up (ps->proof_num_iters, 1 << ps->proof_power);
 			sprintf (buf, "Proof verification will cost %lu squarings\n", verify_cost);
