@@ -12352,6 +12352,15 @@ bingo:	stage = (ecmdata.state > ECM_STATE_MIDSTAGE) ? 2 : (ecmdata.state > ECM_S
 		unlinkSaveFiles (&ecmdata.write_save_file_state);
 		ecmdata.curve = 0;
 		ecmdata.average_B2 = 0;
+		/* An ECMSTAGE2 save file name includes skip_curves (see tempFileName), which just changed.  Save the curves from here on */
+		/* under the new name, the one a restart or a return to this work unit will look for. */
+		if (w->gmp_ecm_file != NULL) {
+			tempFileName (w, filename);
+			uniquifySaveFile (thread_num, filename);
+			sprintf (ftree_filename, "%s.ftree", filename);
+			readSaveFileStateInit (&ecmdata.read_save_file_state, thread_num, filename);
+			writeSaveFileStateInit (&ecmdata.write_save_file_state, filename, 0);
+		}
 	}
 
 /* Create a PRP work unit to immediately test the Mersenne cofactor */

@@ -4466,9 +4466,11 @@ void tempFileName (
 	} else
 		sprintf (buf, "p%ld", p);
 
-/* If skip_curves is set (multiple workers doing ECM on the same GMP_ECM stage 1 results) then use that value to make file name unique */
+/* If skip_curves is set (multiple workers doing ECM on the same GMP_ECM stage 1 results) then use that value to make file name unique. */
+/* Only ECMSTAGE2 lines keep skip_curves in worktodo.txt.  On an ECM= line, ContinueECM adds to skip_curves after each factor, */
+/* so including it would change the save file name in mid-run, and a worker returning to the line would not find its save file. */
 
-	if (w->work_type == WORK_ECM && w->skip_curves) sprintf (buf + strlen (buf), "_%u", w->skip_curves);
+	if (w->work_type == WORK_ECM && w->gmp_ecm_file != NULL && w->skip_curves) sprintf (buf + strlen (buf), "_%u", w->skip_curves);
 
 /* Use different first letters for different work types.  This isn't */
 /* completely compatible with v24 (the -An extension and P-1 and ECM when c=1 */
