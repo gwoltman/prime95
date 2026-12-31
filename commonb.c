@@ -4862,7 +4862,7 @@ int factorPassSetup (
 	if (fachsw) i = fachsw, bits_in_factor = 64;
 	else i = facmsw, bits_in_factor = 32;
 	while (i) bits_in_factor++, i >>= 1;
-	if (bits_in_factor < 50) bits_in_factor = 50;		// PrimeFactor does 2^44 to 2^50 in one pass
+	if (bits_in_factor < 60 && (asm_data->cpu_flags & CPU_FMA3)) bits_in_factor = 60; // PrimeFactor does 2^44 to 2^60 in one pass
 
 /* Initialization for AVX512 FMA code using 2 doubles to factor numbers 45 bits and above. */
 /* We need to initialize the following data: */
@@ -5555,6 +5555,7 @@ begin:	factor_found = 0;
 /* AI whined that asm code has a bug for exponents below 32.  We're certainly not going to fix that!  Instead refuse to TF small exponents as it is a waste of time. */
 
 	if (w->n < 1000000) {
+		if (w->work_type != WORK_FACTOR) return (0);	// Go on to the primality test
 		OutputBoth (thread_num, "Trial factoring small exponents is a waste of time.  Use ECM to find new factors.\n");
 		return (STOP_WORK_UNIT_COMPLETE);
 	}
@@ -5677,6 +5678,10 @@ begin:	factor_found = 0;
 /* reported multiple times when not stopping on a found factor. */
 
 	    end_bits = (bits < 60) ? 60 : bits + 1;
+#ifdef X86_64
+	    // Without FMA, the constants set up at the start of a pass are only good for one bit level
+	    if (bits < 60 && !(facdata.asm_data->cpu_flags & CPU_FMA3)) end_bits = (bits < 50) ? 50 : bits + 1;
+#endif
 	    if (end_bits > test_bits) end_bits = test_bits;
 	    sprintf (w->stage, "TF%d", end_bits);
 
@@ -5972,7 +5977,7 @@ nextpass:	;
 			pkt.done = TRUE;
 			spoolMessage (PRIMENET_ASSIGNMENT_RESULT, &pkt);
 		}
-		if (!find_smaller_factor) break;
+		if (!find_smaller_factor || end_bits < 60) break;	// Higher bit levels only have larger factors
 	    }
 
 /* Output a no factor found message */
