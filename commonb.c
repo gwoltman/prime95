@@ -4613,11 +4613,11 @@ memerr:		OutputStr (thread_num, "Error allocating memory for trial factoring.\n"
 		num_siever_groups = 7, facdata->num_sievers = 6;
 	// I think it will be more efficient to always run with 60 or more siever allocs.  I saw a small
 	// speed increase on Skylake due to the 9% reduction in sieving at the cost of more memory consumed.
-	if (facdata->num_sievers < 60 && IniGetInt (INI_FILE, "UseMaxSieverAllocs", 3) == 2)
+	if (facdata->num_sievers < 60 && IniGetInt (INI_FILE, "UseMaxSieverAllocs", 3) >= 2)
 		num_siever_groups = 77, facdata->num_sievers = 60;
 	// Increasing allocated sievers to 720 may be pushing it.  I need to benchmark this.
 	// It is faster on Skylake, made it the default.
-	if (facdata->num_sievers < 720 && IniGetInt (INI_FILE, "UseMaxSieverAllocs", 3) == 3)
+	if (facdata->num_sievers < 720 && IniGetInt (INI_FILE, "UseMaxSieverAllocs", 3) == 3 && facdata->asm_data->p <= 1500000000)
 		num_siever_groups = 1001, facdata->num_sievers = 720;
 
 	// Calculate with small primes will be cleared by the initialization of the sieve area.
@@ -5033,7 +5033,8 @@ int factorPassSetup (
 			savefac1 = ((uint64_t) facmsw) << 32;
 
 			// Find next integer of the form 2kp+1
-			rem = mod96_32 (savefac0, savefac1, (uint32_t) asm_data->p * 2);
+			rem = mod96_32 (savefac0, savefac1, (uint32_t) asm_data->p);
+			if ((rem ^ savefac1) & 1) rem += asm_data->p;
 			add96_64 (&savefac0, &savefac1, asm_data->p * 2 - rem + 1);
 
 			// Now make sure we have the right remainder for this factoring pass
@@ -5977,7 +5978,7 @@ nextpass:	;
 
 /* Output a no factor found message */
 
-	    if (end_bits >= report_bits) {
+	    if (end_bits >= report_bits && !factor_found) {
 		unsigned int start_bits;
 
 		start_bits = (end_bits == report_bits) ? (unsigned int) w->sieve_depth : bits;
